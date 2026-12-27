@@ -10,6 +10,7 @@ import { expectAcpHalt } from "./fixtures/expect-acp-halt.js"
 
 type FakeEvent =
   | { kind: "spawn"; pid: number; argv: string[] }
+  | { kind: "resume"; pid: number; sessionId: string }
   | { kind: "prompt"; pid: number; description: string; cardModel?: string; tools: string[]; modelId?: string }
 
 const sessionID = "test-seat"
@@ -18,6 +19,7 @@ const normalFinish = { unified: "stop", raw: "end_turn" }
 
 async function withFakeAgy(check: (fixture: {
   bridge: SessionBridgeManager
+  reopen: () => Promise<SessionBridgeManager>
   directory: string
   events: () => FakeEvent[]
 }) => Promise<void>) {
@@ -32,7 +34,7 @@ async function withFakeAgy(check: (fixture: {
   const previousEnv = Object.keys(env).map((key) => [key, process.env[key]] as const)
   const store = new Map<string, unknown>()
   resetSharedCatalogForTests()
-  const bridge = new SessionBridgeManager({
+  const open = () => new SessionBridgeManager({
     location: { directory },
     session: { get: () => Effect.succeed({ location: { directory } }) },
     storage: {
@@ -41,6 +43,7 @@ async function withFakeAgy(check: (fixture: {
       remove: (key: string) => Effect.sync(() => void store.delete(key)),
     },
   } as never, directory, undefined, { readPreamble: () => undefined })
+  let bridge = open()
   try {
     writeFileSync(launcher, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`, { mode: 0o755 })
     Object.assign(process.env, env)
@@ -49,6 +52,11 @@ async function withFakeAgy(check: (fixture: {
     const log = join(directory, "fake-agy.jsonl")
     await check({
       bridge,
+      reopen: async () => {
+        await bridge.disposeAll()
+        bridge = open()
+        return bridge
+      },
       directory,
       events: () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [],
     })
@@ -146,6 +154,28 @@ describe.skipIf(process.platform === "win32")("named Antigravity seats and ACP h
     })
   })
 
+  test("resumes only the same role after reload and drops it for an unnamed turn", async () => {
+    await withFakeAgy(async ({ bridge, directory, events, reopen }) => {
+      writeCard(directory, "planner", "read_file")
+      writeCard(directory, "reviewer", "run_command")
+      await bridge.createLanguageModel(modelID).doGenerate(call("Plan", "planner"))
+      const first = events().find((event) => event.kind === "spawn")!
+      const reopened = await reopen()
+      await reopened.createLanguageModel(modelID).doGenerate(call("Continue", "planner"))
+      const changed = (await reopen()).createLanguageModel(modelID)
+      await changed.doGenerate(call("Review", "reviewer"))
+      await changed.doGenerate(call("No role"))
+      const spawns = events().filter((event) => event.kind === "spawn")
+      expect(spawns).toHaveLength(4)
+      expectAgentArgv(spawns[1].argv, "planner")
+      expectAgentArgv(spawns[2].argv, "reviewer")
+      expect(spawns[3].argv).not.toContain("--agent")
+      expect(events().filter((event) => event.kind === "resume")).toEqual([
+        { kind: "resume", pid: spawns[1].pid, sessionId: `fake-agy-${first.pid}` },
+      ])
+    })
+  })
+
   test("leaves an initialized agentless warm spare available for an unnamed session", async () => {
     await withFakeAgy(async ({ bridge, directory, events }) => {
       writeCard(directory, "planner", "read_file")
@@ -181,7 +211,8 @@ describe.skipIf(process.platform === "win32")("named Antigravity seats and ACP h
       writeCard(directory, agent, "read_file", ".opencode")
       const model = bridge.createLanguageModel(modelID)
       await expect(model.doStream(call("Do the work", agent))).rejects.toThrow(agent)
-      expect(events().filter((event) => event.kind === "prompt")).toEqual([])
+      await expect(model.doStream(call("Wrong directory", "../agents/planner"))).rejects.toThrow("../agents/planner")
+      expect(events()).toEqual([])
     })
   })
 

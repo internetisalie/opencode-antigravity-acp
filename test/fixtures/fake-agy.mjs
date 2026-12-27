@@ -50,6 +50,9 @@ input.on("line", (line) => {
     case "session/new":
       send({ id, result: { sessionId: `fake-agy-${process.pid}` } })
       return
+    case "session/resume":
+      record({ kind: "resume", sessionId: params.sessionId })
+      break
     case "session/set_model":
       models.set(params.sessionId, params.modelId)
       break
