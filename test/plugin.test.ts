@@ -1,20 +1,25 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
+  buildAgySpawnOptions,
   buildModelCatalog,
   discoverAcpModels,
+  hasLiveModelCatalog,
   resolveAcpAuthMethod,
   resolveAgyBinary,
   type AcpDiscoveredModel,
+  type AcpPromptResult,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
+  ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
@@ -28,6 +33,7 @@ import {
   sanitizeForNonAcpModel,
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
+import plugin from "../src/index.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
@@ -35,18 +41,39 @@ import {
   quotaBucketForModel,
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
+import { expectAcpHalt } from "./fixtures/expect-acp-halt.js"
 
-function makeMockCtx(initialStorage?: Record<string, unknown>) {
+const bridgeEnv = [
+  "ANTIGRAVITY_ACP_NATIVE_TOOLS",
+  "ANTIGRAVITY_ACP_DEBUG_TOOLS",
+  "ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE",
+  "ANTIGRAVITY_ACP_PREAMBLE",
+] as const
+let previousBridgeEnv: (string | undefined)[]
+beforeEach(() => {
+  previousBridgeEnv = bridgeEnv.map((key) => process.env[key])
+  for (const key of bridgeEnv) delete process.env[key]
+  process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
+})
+afterEach(() => {
+  for (const [index, key] of bridgeEnv.entries()) {
+    const value = previousBridgeEnv[index]
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+})
+
+function makeMockCtx(initialStorage?: Record<string, unknown>, directory = "/tmp/acp-test-dir") {
   const store = new Map<string, unknown>(Object.entries(initialStorage ?? {}))
   return {
-    location: { directory: "/tmp/acp-test-dir" },
+    location: { directory },
     storage: {
       get: (k: string) => Effect.succeed(store.get(k)),
       set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
       remove: (k: string) => Effect.sync(() => void store.delete(k)),
     },
     session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+      get: () => Effect.succeed({ location: { directory } }),
       update: () => Effect.void,
     },
     permission: {
@@ -95,6 +122,21 @@ describe("resolveAgyBinary & missing binary handling", () => {
     await expect(
       discoverAcpModels("/tmp", { binaryPath: "/nonexistent/path/agy-missing-bin" }),
     ).rejects.toBeInstanceOf(AgyNotFoundError)
+  })
+})
+
+describe("buildAgySpawnOptions", () => {
+  test("hides the Windows console window and keeps stdio piped", () => {
+    const opts = buildAgySpawnOptions({ cwd: "/tmp/acp-test-dir" }, "win32")
+    expect(opts.windowsHide).toBe(true)
+    expect(opts.detached).toBe(false)
+    expect(opts.stdio).toEqual(["pipe", "pipe", "pipe"])
+  })
+
+  test("keeps detached on non-Windows platforms", () => {
+    const opts = buildAgySpawnOptions({ cwd: "/tmp/acp-test-dir" }, "linux")
+    expect(opts.windowsHide).toBe(true)
+    expect(opts.detached).toBe(true)
   })
 })
 
@@ -150,6 +192,186 @@ describe("McpRelayServer", () => {
 })
 
 describe("SessionBridgeManager native ACP tool results", () => {
+  test.each([0, 1, 2])("rejects late and %i queued relay calls after ACP settles while preserving dispatched results", async (count) => {
+    let settle!: (value: any) => void
+    const prompt = new Promise<any>((resolve) => { settle = resolve })
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
+        setMode: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: () => prompt,
+      } as any),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "relay-test" }
+    const user = { role: "user", content: [{ type: "text", text: "Run tools" }] }
+    const firstStream = (await lm.doStream({ prompt: [user], headers } as any)).stream
+    const session = (bridge as any).sessions.get("relay-test")
+    const turn = session.activeTurn
+    const first = (bridge as any).handleIncomingMcpCall("relay-test", "execute", {}, new AbortController().signal)
+    ;(bridge as any).tryFlushToolCalls(session, turn)
+    const firstParts = await readAllParts(firstStream)
+    const call = firstParts.find((p) => p.type === "tool-call")
+    const abort = new AbortController()
+    const queuedResults: any[] = []
+    const queued = Array.from({ length: count }, () =>
+      (bridge as any).handleIncomingMcpCall("relay-test", "execute", {}, abort.signal)
+        .then((result: any) => { queuedResults.push(result) }),
+    )
+    settle({ stopReason: "end_turn" })
+    await prompt
+    await Promise.resolve()
+    await Promise.resolve()
+    let lateResult: any
+    const late = (bridge as any).handleIncomingMcpCall("relay-test", "execute", {}, new AbortController().signal)
+      .then((result: any) => { lateResult = result })
+    await Promise.resolve()
+    await Promise.resolve()
+    try {
+      expect(queuedResults.map((result) => result.isError)).toEqual(Array(count).fill(true))
+      expect(lateResult?.isError).toBe(true)
+      expect(turn.pendingMcpCalls.size).toBe(1)
+      abort.abort()
+      await Promise.all(queued)
+      await late
+      const next = await readAllParts((await lm.doStream({
+        prompt: [user, { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId,
+          toolName: "execute", output: { type: "text", value: "actual result" } }] }], headers,
+      } as any)).stream)
+      expect(await first).toEqual({ content: [{ type: "text", text: "actual result" }], isError: false })
+      expect(next.filter((p) => p.type === "tool-call")).toHaveLength(0)
+      expect(next.at(-1)?.finishReason?.unified).toBe("stop")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  for (const [source, raw, message] of [
+    ["streamed quota", "quota_cooldown", "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"],
+    ["RPC denial", "api_error_halted", "ACP prompt request denied"],
+  ] as const) {
+    test.each([
+      ["active", "text"], ["cleared", "text"],
+      ["active", "media"], ["cleared", "media"],
+      ["cleared", "interrupt then new request"],
+      ["cleared", "unlabelled attachment"],
+    ] as const)(
+      `matches a detached ${source} halt with cooldown %s and %s`,
+      async (cooldown, kind) => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-detached-halt-"))
+        const sessionID = "relay-halt-test"
+        const acpSessionId = "acp-relay-halt"
+        const agent = "reviewer"
+        const headers = { "x-opencode-session-id": sessionID, "x-opencode-agent": agent }
+        const user: LanguageModelV3CallOptions["prompt"][number] = {
+          role: "user",
+          content: [{ type: "text", text: "Run tools" }],
+        }
+        const pending = Promise.withResolvers<AcpPromptResult>()
+        const endTurn: AcpPromptResult = { stopReason: "end_turn" }
+        let promptCount = 0
+        let sendUpdate: ((sessionId: string, update: AcpSessionUpdate) => void) | undefined
+        const bridge = new SessionBridgeManager(makeMockCtx(undefined, directory), directory, undefined, {
+          createProc: ({ onUpdate }) => {
+            sendUpdate = onUpdate
+            return {
+              isClosed: false,
+              initialize: async () => ({}),
+              authenticate: async () => ({}),
+              newSession: async () => ({ sessionId: acpSessionId }),
+              resumeSession: async () => ({ sessionId: acpSessionId }),
+              setModel: async () => {},
+              setMode: async () => {},
+              notifyCancel: () => {},
+              killImmediate: () => {},
+              dispose: async () => {},
+              prompt: () => {
+                promptCount++
+                return promptCount === 1 ? pending.promise : Promise.resolve(endTurn)
+              },
+            } as any
+          },
+        })
+        try {
+          const cards = path.join(directory, ".agents", "agents")
+          fs.mkdirSync(cards, { recursive: true })
+          fs.writeFileSync(path.join(cards, `${agent}.md`), "Reviewer card\n")
+          const lm = bridge.createLanguageModel("gemini-4-neon")
+          const { stream } = await lm.doStream({ prompt: [user], headers })
+          const session = (bridge as any).sessions.get(sessionID)
+          const relayed = (bridge as any).handleIncomingMcpCall(sessionID, "execute", {}, new AbortController().signal)
+          ;(bridge as any).tryFlushToolCalls(session, session.activeTurn)
+          const firstParts = await readAllParts(stream)
+          const call = firstParts.find((p) => p.type === "tool-call")
+          expect(call).toMatchObject({ toolName: "execute" })
+          expect(firstParts.at(-1)?.finishReason).toEqual({ unified: "tool-calls", raw: "tool_calls" })
+          expect(bridge.getState(sessionID).cooldownUntil).toBeNull()
+
+          if (source === "streamed quota") {
+            expect(sendUpdate).toBeDefined()
+            sendUpdate!(acpSessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: message } })
+            pending.resolve(endTurn)
+          } else {
+            pending.reject(Object.assign(new Error(message), { acpCode: -32603, acpData: { status: "PERMISSION_DENIED" } }))
+          }
+          expect(await relayed).toMatchObject({ isError: true })
+          expect(bridge.getState(sessionID).cooldownUntil).toBeGreaterThan(Date.now())
+          if (cooldown === "cleared") {
+            // An open breaker would also suppress a new ACP prompt.
+            ;(bridge as any).cooldownsByBucket.clear()
+            expect(bridge.getState(sessionID).cooldownUntil).toBeNull()
+          }
+
+          const tail: LanguageModelV3CallOptions["prompt"] = []
+          if (kind !== "text") {
+            tail.push({
+              role: "user",
+              content: [
+                { type: "text", text: kind === "unlabelled attachment" ? "" : "Attached media from tool result:" },
+                { type: "file", mediaType: "image/png", data: "AQID" },
+              ],
+            })
+          }
+          if (kind === "interrupt then new request") {
+            await bridge.handleInterrupt(sessionID, "Interrupted by user")
+            expect(session.detachedHalt).toBeUndefined()
+            tail.push({ role: "user", content: [{ type: "text", text: "Start a new task" }] })
+          }
+          const continuation = await lm.doStream({
+            prompt: [
+              user,
+              {
+                role: "tool",
+                content: [{
+                  type: "tool-result",
+                  toolCallId: call.toolCallId,
+                  toolName: call.toolName,
+                  output: { type: "text", value: "actual result" },
+                }],
+              },
+              ...tail,
+            ],
+            headers,
+          })
+          const parts = await readAllParts(continuation.stream)
+          if (kind === "interrupt then new request") {
+            expect(promptCount).toBe(2)
+            expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
+            return
+          }
+          expect(promptCount).toBe(1)
+          expectAcpHalt(parts, raw)
+          expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain(message)
+        } finally {
+          pending.resolve(endTurn)
+          await bridge.disposeAll()
+          fs.rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+  }
+
   async function streamToolUpdates(updates: readonly AcpSessionUpdate[]) {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => ({
@@ -181,27 +403,102 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
   test("keeps the announced tool name on terminal updates with an omitted or changed name", async () => {
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", status: "pending" },
-      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress" },
+      { sessionUpdate: "tool_call", toolCallId: "read", name: "read_file", status: "pending", rawInput: { Path: "/repo/a" } },
+      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "in_progress", title: "Print directory", rawInput: { CommandLine: "pwd", WaitMsBeforeAsync: 1000 } },
       { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed", rawOutput: "file text" },
-      { sessionUpdate: "tool_call_update", toolCallId: "run", name: "execute", status: "failed", rawOutput: "command failed" },
+      { sessionUpdate: "tool_call_update", toolCallId: "run", name: "read_file", status: "failed", rawOutput: "command failed" },
     ])
 
     const calls = parts.filter((p) => p.type === "tool-call")
-    expect(calls.map((p) => [p.toolCallId, p.toolName])).toEqual([
-      ["read", "acp_read_file"],
-      ["run", "acp_run_command"],
+    expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input), p.providerExecuted])).toEqual([
+      ["read", "read", { filePath: "/repo/a" }, true],
+      ["run", "bash", { description: "Print directory", command: "pwd" }, true],
     ])
+    expect(calls.every((p) => p.providerMetadata?.["antigravity-acp"]?.acp === true)).toBe(true)
+    expect(parts.filter((p) => p.type === "tool-input-start").every(
+      (p) => p.providerMetadata?.["antigravity-acp"]?.acp === true,
+    )).toBe(true)
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
-      ["read", "acp_read_file", "file text", false],
-      ["run", "acp_run_command", "command failed", true],
+      ["read", "read", "file text", false],
+      ["run", "bash", "command failed", true],
     ])
+  })
+
+  test("does not emit mapped native parts for relayed MCP updates", async () => {
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "relay", name: "mcp_oc_execute", kind: "execute" },
+      { sessionUpdate: "tool_call_update", toolCallId: "relay", name: "run_command", status: "completed" },
+    ])
+    expect(parts.filter((p) => ["tool-input-start", "tool-call", "tool-result"].includes(p.type))).toEqual([])
+  })
+
+  test("restores legacy display names and raw inputs with native tools off", async () => {
+    process.env.ANTIGRAVITY_ACP_NATIVE_TOOLS = "off"
+    const rawInput = { CommandLine: "pwd", WaitMsBeforeAsync: 1000 }
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", kind: "execute", title: "Directory", rawInput },
+      { sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed" },
+    ])
+    expect(parts.find((p) => p.type === "tool-call")).toMatchObject({
+      toolName: "acp_run_command", input: JSON.stringify(rawInput), providerExecuted: true,
+    })
+    expect(parts.find((p) => p.type === "tool-result")?.toolName).toBe("acp_run_command")
+  })
+
+  test.skipIf(process.platform === "win32")("logs the first tool shape only after opt-in, with a private file and truncated strings", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-tool-log-"))
+    const file = path.join(dir, "calls.jsonl")
+    process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE = file
+    const rawInput = { sample: "x ".repeat(175), short: "value" }
+    const updates = [
+      { sessionUpdate: "tool_call", toolCallId: "a", name: "diagnostic_tool", kind: "other", rawInput },
+      { sessionUpdate: "tool_call", toolCallId: "b", name: "diagnostic_tool", kind: "other", rawInput: { sample: "not first" } },
+      { sessionUpdate: "tool_call", toolCallId: "c", name: "diagnostic_tool", kind: "execute", rawInput: { CommandLine: "pwd" } },
+    ] as const
+    try {
+      await streamToolUpdates(updates)
+      expect(fs.existsSync(file)).toBe(false)
+      process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS = "true"
+      await streamToolUpdates(updates)
+      expect(fs.existsSync(file)).toBe(false)
+      process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS = "1"
+      await streamToolUpdates(updates)
+      const lines = fs.readFileSync(file, "utf8").trimEnd().split("\n")
+      expect(lines.map((line) => JSON.parse(line))).toEqual([
+        { name: "diagnostic_tool", kind: "other", rawInput: { ...rawInput, sample: "x ".repeat(150) }, mappedTo: "acp_diagnostic_tool" },
+        { name: "diagnostic_tool", kind: "execute", rawInput: { CommandLine: "pwd" }, mappedTo: "bash" },
+      ])
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform === "win32")("refuses a symlink or a shared file without interrupting the tool stream", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-tool-log-"))
+    const file = path.join(dir, "calls.jsonl")
+    const link = path.join(dir, "link.jsonl")
+    process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS = "1"
+    try {
+      fs.writeFileSync(file, "unchanged", { mode: 0o600 })
+      fs.symlinkSync(file, link)
+      process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE = link
+      await streamToolUpdates([{ sessionUpdate: "tool_call", toolCallId: "a", name: "linked_log_shape", status: "completed" }])
+      expect(fs.readFileSync(file, "utf8")).toBe("unchanged")
+      fs.chmodSync(file, 0o644)
+      process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE = file
+      const parts = await streamToolUpdates([{ sessionUpdate: "tool_call", toolCallId: "a", name: "shared_log_shape", status: "completed" }])
+      expect(fs.readFileSync(file, "utf8")).toBe("unchanged")
+      expect(parts.find((p) => p.type === "tool-result")?.toolName).toBe("acp_shared_log_shape")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test("marks an unfinished tool as unknown with its original name when the turn ends", async () => {
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "pending" },
+      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "pending", rawInput: { CommandLine: "pwd" } },
       { sessionUpdate: "tool_call_update", toolCallId: "run", status: "in_progress", kind: "execute" },
     ])
 
@@ -209,7 +506,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
       toolCallId: "run",
-      toolName: "acp_run_command",
+      toolName: "bash",
       result: { status: "unknown" },
       isError: true,
     })
@@ -218,14 +515,14 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
   test("uses the result when the initial tool call already reports a terminal status", async () => {
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "read", kind: "read", status: "completed", rawOutput: "file text" },
+      { sessionUpdate: "tool_call", toolCallId: "read", kind: "read", status: "completed", rawInput: { Path: "/repo/a" }, rawOutput: "file text" },
     ])
 
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
       toolCallId: "read",
-      toolName: "acp_read",
+      toolName: "read",
       result: "file text",
       isError: false,
     })
@@ -291,6 +588,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
       toolCallId: "native-1",
       name: "run_command",
       status: "in_progress",
+      rawInput: { CommandLine: "pwd" },
     })
 
     const streamReaderPromise = readAllParts(activeStream)
@@ -301,7 +599,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     expect(midTurnParts.some((p) => p.type === "error")).toBe(false)
     expect(midTurnParts.find((p) => p.type === "tool-result")).toMatchObject({
       toolCallId: "native-1",
-      toolName: "acp_run_command",
+      toolName: "bash",
       result: { status: "unknown" },
       isError: true,
     })
@@ -1346,8 +1644,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-quota-1" },
     } as any)
     const parts1 = await readAllParts(res1.stream)
-    expect(parts1.some((p) => p.type === "error")).toBe(false)
-    expect(parts1.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+    expectAcpHalt(parts1, "quota_cooldown")
     const text1 = parts1.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
     expect(text1).toContain("quota")
     expect(factoryCalls.length).toBe(1)
@@ -1358,7 +1655,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(s.proc.isClosed).toBe(false)
     expect(s.acpSessionId).toBe("acp-quota-1")
     expect(factoryCalls[0].disposed).toBe(false)
-    expect(await (bridge as any).runStorageGet("ses-quota-1")).toBe("acp-quota-1")
+    expect(await (bridge as any).runStorageGet("ses-quota-1")).toEqual({ acpSessionId: "acp-quota-1" })
 
     // Same-pool retry is gated without spawning or prompting.
     const promptsBefore = factoryCalls[0]._state.prompts.length
@@ -1368,7 +1665,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-quota-1" },
     } as any)
     const blockedParts = await readAllParts(resBlocked.stream)
-    expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(blockedParts, "circuit_open")
     expect(factoryCalls.length).toBe(1)
     expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore)
     // Session-bucket cooldown is exposed for the GUI banner.
@@ -1435,8 +1732,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-fatal-1" },
     } as any)
     const parts = await readAllParts(res.stream)
-    expect(parts.some((p) => p.type === "error")).toBe(false)
-    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("api_error_halted")
+    expectAcpHalt(parts, "api_error_halted")
 
     // Global path kills the proc, clears the session id + storage.
     const s = (bridge as any).getOrCreateSession("ses-fatal-1")
@@ -1452,7 +1748,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-fatal-1" },
     } as any)
     const blockedParts = await readAllParts(resBlocked.stream)
-    expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(blockedParts, "circuit_open")
     expect(factoryCalls.length).toBe(1)
     await bridge.disposeAll()
   })
@@ -1721,7 +2017,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           return Promise.resolve({ stopReason: "end_turn" })
         })
         fake.resumeSession = async () => {
-          throw new Error("session gone")
+          throw Object.assign(new Error("session gone"), { acpCode: -32002 })
         }
         return fake as any
       },
@@ -1954,7 +2250,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       headers: { "x-opencode-session-id": "ses-local-marker" },
     } as any)
     const parts = await readAllParts(res.stream)
-    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(parts, "circuit_open")
     for (const p of parts) {
       if (p.type === "text-start" || p.type === "text-end" || p.type === "finish") {
         expect((p as any).providerMetadata?.["antigravity-acp"]?.localStatus).toBe(true)
@@ -2177,7 +2473,7 @@ describe("Remaining fixes regression", () => {
     const s1 = (bridge as any).getOrCreateSession("lr1")
     expect(s1.proc).toBeUndefined()
     expect(s1.acpSessionId).toBe("acp-lru-0")
-    expect(await (bridge as any).runStorageGet("lr1")).toBe("acp-lru-0")
+    expect(await (bridge as any).runStorageGet("lr1")).toEqual({ acpSessionId: "acp-lru-0" })
     expect(bridge.getState("lr2").connected).toBe(true)
     expect(bridge.getState("lr3").connected).toBe(true)
     await bridge.disposeAll()
@@ -2235,7 +2531,7 @@ describe("Remaining fixes regression", () => {
     await waitFor(() => factoryCalls[1].disposed)
     expect(bridge.getState("fg2").connected).toBe(false)
     // Storage for the evicted idle session is still preserved.
-    expect(await (bridge as any).runStorageGet("fg2")).toBe("acp-fg-1")
+    expect(await (bridge as any).runStorageGet("fg2")).toEqual({ acpSessionId: "acp-fg-1" })
     s1.foregroundCount = 0
     await bridge.disposeAll()
   })
@@ -2393,7 +2689,7 @@ describe("CodeRabbit final 8 findings", () => {
     releaseSettling()
     const r2 = await p2
     const parts2 = await readAllParts(r2.stream)
-    expect(parts2.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(parts2, "circuit_open")
     expect(promptCalls).toHaveLength(0)
 
     // Unrelated pool proceeds on the same live session.
@@ -2482,7 +2778,7 @@ describe("CodeRabbit final 8 findings", () => {
       authenticate: async () => ({}),
       newSession: async () => ({ sessionId: "acp-fresh-restart" }),
       resumeSession: async () => {
-        throw new Error("session gone")
+        throw Object.assign(new Error("session gone"), { acpCode: -32002 })
       },
       setModel: async () => {},
       setMode: async () => {},
@@ -2693,7 +2989,7 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
+  test("d) finishTurnWithStatus preserves lastContextUsed after interrupt/error", async () => {
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
       throw new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached")
@@ -2704,8 +3000,8 @@ describe("Token/context window usage reporting", () => {
       headers: { "x-opencode-session-id": "ses-usage-d" },
     } as any)
     const parts = await readAllParts(res.stream)
+    expectAcpHalt(parts, "quota_cooldown")
     const finish = parts.find((p) => p.type === "finish")
-    expect(finish?.finishReason?.raw).toBe("quota_cooldown")
     expect(finish?.usage.inputTokens.total).toBe(7777)
     await bridge.disposeAll()
   })
@@ -2977,5 +3273,504 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const { elicitationToQuestions } = await import("../src/question-bridge.js")
     const bridged = elicitationToQuestions(agyForm)!
     expect(bridged.respond([[], [], []])).toBeUndefined()
+  })
+})
+
+describe("Auxiliary session hooks, fallback title, parameterized data: URIs", () => {
+  type Reg = { name: string; fn: (input: any) => any; opts?: any }
+
+  async function withPluginHooks(body: (regs: Reg[]) => Promise<void>) {
+    const regs: Reg[] = []
+    const ctx: any = {
+      ...makeMockCtx(),
+      session: {
+        get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+        update: () => Effect.void,
+        hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
+      },
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      rpc: { register: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* (plugin as any).effect(ctx)
+          yield* Effect.promise(() => body(regs))
+        }),
+      ),
+    )
+    resetSharedCatalogForTests()
+  }
+
+  const unscoped = (regs: Reg[], name: string) => regs.filter((r) => r.name === name && !r.opts)
+
+  const acpTurn = () => ({
+    role: "assistant",
+    content: [
+      { type: "text", text: "LEAD" },
+      { type: "tool-call", id: "c1", name: "acp_run_command", input: { CommandLine: "echo CMD" }, providerExecuted: true },
+      { type: "tool-result", id: "c1", name: "acp_run_command", result: { type: "text", value: "OUT" }, providerExecuted: true },
+    ],
+  })
+
+  for (const hook of ["compaction", "generate", "title"] as const) {
+    test(`${hook}: ACP-hosted tool calls are rewritten as text for a non-ACP model only`, async () => {
+      await withPluginHooks(async (regs) => {
+        expect(unscoped(regs, hook)).toHaveLength(1)
+        const run = (input: any) => Effect.runPromise(unscoped(regs, hook)[0].fn(input))
+
+        const other: any[] = [{ role: "user", content: [{ type: "text", text: "U" }] }, acpTurn()]
+        await run({ model: { providerID: "anthropic" }, messages: other })
+        expect(other[1].content).toHaveLength(1)
+        expect(other[1].content[0].type).toBe("text")
+        expect(other[1].content[0].text).toContain("[Antigravity tool call `acp_run_command`")
+        expect(other[1].content[0].text).toContain("[Antigravity tool `acp_run_command` result: OUT]")
+
+        const own: any[] = [acpTurn()]
+        await run({ model: { providerID: ACP_PROVIDER_ID }, messages: own })
+        expect(own[0].content).toHaveLength(3)
+        expect(own[0].content[1].type).toBe("tool-call")
+      })
+    })
+  }
+
+  test("title: the ACP-scoped local title hook keeps working next to the unscoped sanitizer", async () => {
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.filter((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)
+      expect(scoped).toHaveLength(1)
+      const input: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "  Hello   world " }] }] }
+      await Effect.runPromise(scoped[0].fn(input))
+      expect(input.result).toBe("Hello world")
+    })
+  })
+
+  test("title: an image- or file-only first user message gets a local 'Attachment' title", async () => {
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
+      const image: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }] }] }
+      await Effect.runPromise(scoped.fn(image))
+      expect(image.result).toBe("Attachment")
+
+      const empty: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [] }] }
+      await Effect.runPromise(scoped.fn(empty))
+      expect(empty.result).toBeUndefined()
+
+      const blank: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "   " }] }] }
+      await Effect.runPromise(scoped.fn(blank))
+      expect(blank.result).toBeUndefined()
+
+      const textFirst: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }, { type: "text", text: "describe it" }] }],
+      }
+      await Effect.runPromise(scoped.fn(textFirst))
+      expect(textFirst.result).toBe("describe it")
+    })
+  })
+
+  test("data: URIs with several parameters are decoded; non-base64 and remote data stay placeholders", () => {
+    const prompt: any = [
+      {
+        role: "user",
+        content: [
+          { type: "file", mediaType: "image/png", filename: "param.png", data: "data:image/png;charset=utf-8;base64,QUFBQQ==" },
+          { type: "file", mediaType: "image/png", filename: "plain.png", data: "data:image/png;base64,QUFBQQ==" },
+          { type: "file", mediaType: "image/svg+xml", filename: "inline.svg", data: "data:image/svg+xml,<svg/>" },
+          { type: "file", mediaType: "image/png", filename: "remote.png", data: "https://example.com/remote.png" },
+        ],
+      },
+    ]
+    expect(buildThinAcpPromptBlocks(prompt)).toEqual([
+      { type: "image", data: "QUFBQQ==", mimeType: "image/png" },
+      { type: "image", data: "QUFBQQ==", mimeType: "image/png" },
+      { type: "text", text: "[Attached file: inline.svg (image/svg+xml)]" },
+      { type: "text", text: "[Attached file: remote.png (image/png)]" },
+    ])
+  })
+
+  describe("session_info_update titles", () => {
+    afterEach(() => {
+      resetSharedCatalogForTests()
+    })
+
+    const DEFAULT_TITLE = "New session - 2026-01-02T03:04:05.678Z"
+
+    function makeTitleBridge(opts: {
+      currentTitle: () => string | undefined
+      updates: Array<string | string[]>
+      updateImpl?: (title: string) => Effect.Effect<void, Error>
+    }) {
+      const applied: string[] = []
+      const attempts: string[] = []
+      const ctx = makeMockCtx()
+      ctx.session.get = () => Effect.succeed({ title: opts.currentTitle(), location: { directory: "/tmp/acp-test-dir" } })
+      ctx.session.update = ({ title }: { title: string }) =>
+        Effect.suspend(() => {
+          attempts.push(title)
+          return opts.updateImpl?.(title) ?? Effect.void
+        }).pipe(Effect.tap(() => Effect.sync(() => void applied.push(title))))
+      let turn = 0
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: ({ onUpdate }) =>
+          ({
+            isClosed: false,
+            initialize: async () => ({}),
+            authenticate: async () => ({}),
+            newSession: async () => ({ sessionId: "acp-title-1" }),
+            resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+            setModel: async () => {},
+            setMode: async () => {},
+            setConfigOption: async () => {},
+            closeSession: async () => {},
+            notifyCancel: () => {},
+            cancel: async () => {},
+            prompt: async (sid: string) => {
+              const titles = [opts.updates[turn++] ?? []].flat()
+              for (const title of titles) onUpdate?.(sid, { sessionUpdate: "session_info_update", title })
+              return { stopReason: "end_turn" }
+            },
+            dispose: async () => {},
+          }) as any,
+      })
+      const runTurn = async (sessionID: string) => {
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        const res = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": sessionID },
+        } as any)
+        await readAllParts(res.stream)
+      }
+      // The update handler sets `titleUpdating` before the prompt settles, so this waits for exactly the pending lookup/update.
+      const settled = (sessionID: string) => waitFor(() => !(bridge as any).getOrCreateSession(sessionID).titleUpdating)
+      return { bridge, applied, attempts, runTurn, settled }
+    }
+
+    test("replaces the placeholder title but never a title the user set", async () => {
+      for (const [current, expected] of [
+        [DEFAULT_TITLE, ["Agy Title"]],
+        [undefined, ["Agy Title"]],
+        ["My renamed session", []],
+        [`  ${DEFAULT_TITLE}`, []],
+      ] as const) {
+        const { bridge, applied, runTurn, settled } = makeTitleBridge({ currentTitle: () => current, updates: ["Agy Title"] })
+        await runTurn("ses-title-a")
+        await settled("ses-title-a")
+        expect(applied).toEqual([...expected])
+        await bridge.disposeAll()
+      }
+    })
+
+    test("a failed title update is retried by the next identical suggestion", async () => {
+      let fail = true
+      const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: ["Same Title", "Same Title", "Same Title"],
+        updateImpl: () => (fail ? Effect.fail(new Error("update failed")) : Effect.void),
+      })
+      await runTurn("ses-title-b")
+      await settled("ses-title-b")
+      expect(attempts).toEqual(["Same Title"])
+      expect(applied).toEqual([])
+      fail = false
+      await runTurn("ses-title-b")
+      await settled("ses-title-b")
+      expect(attempts).toEqual(["Same Title", "Same Title"])
+      expect(applied).toEqual(["Same Title"])
+      // Once applied, a third identical suggestion is deduplicated.
+      await runTurn("ses-title-b")
+      await settled("ses-title-b")
+      expect(attempts).toHaveLength(2)
+      await bridge.disposeAll()
+    })
+
+    test("resetSession lets the same suggestion apply again", async () => {
+      const { bridge, applied, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: ["Reset Title", "Reset Title"],
+      })
+      await runTurn("ses-title-c")
+      await settled("ses-title-c")
+      expect(applied).toEqual(["Reset Title"])
+      await bridge.resetSession("ses-title-c")
+      await runTurn("ses-title-c")
+      await settled("ses-title-c")
+      expect(applied).toEqual(["Reset Title", "Reset Title"])
+      await bridge.disposeAll()
+    })
+
+    test("suggestions that arrive while an update is running are dropped, so an older title cannot overwrite a newer one", async () => {
+      let release!: () => void
+      const gate = new Promise<void>((r) => (release = r))
+      const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: [["First Title", "First Title", "Second Title"]],
+        updateImpl: () => Effect.promise(() => gate),
+      })
+      await runTurn("ses-title-d")
+      expect(attempts).toEqual(["First Title"])
+      release()
+      await settled("ses-title-d")
+      expect(applied).toEqual(["First Title"])
+      await bridge.disposeAll()
+    })
+
+    test("resetSession clears a stuck title update so new suggestions apply again", async () => {
+      let release!: () => void
+      const gate = new Promise<void>((r) => (release = r))
+      let calls = 0
+      const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: ["Stuck Title", "Fresh Title"],
+        updateImpl: () => (calls++ === 0 ? Effect.promise(() => gate) : Effect.void),
+      })
+      await runTurn("ses-title-e")
+      expect(attempts).toEqual(["Stuck Title"])
+      // The first update hangs with the flag set; a reset must not leave the session muted forever.
+      await bridge.resetSession("ses-title-e")
+      await runTurn("ses-title-e")
+      await settled("ses-title-e")
+      expect(attempts).toEqual(["Stuck Title", "Fresh Title"])
+      expect(applied).toEqual(["Fresh Title"])
+      release()
+      await bridge.disposeAll()
+    })
+  })
+})
+
+describe("session/resume results and errors, cached catalog on empty discovery", () => {
+  afterEach(() => {
+    resetSharedCatalogForTests()
+  })
+
+  const SID = "ses-resume"
+  const KEY = `antigravity-acp:session:${SID}`
+  const acpError = (code: number, data?: unknown) => Object.assign(new Error(`acp error ${code}`), { acpCode: code, acpData: data })
+
+  function makeResumeBridge(resume: (params: any) => Promise<any>, extra?: { newSession?: () => Promise<any>; onCatalogChanged?: () => void; onSetModel?: (bridge: SessionBridgeManager) => Promise<void>; removeFails?: boolean }) {
+    const holder: { bridge?: SessionBridgeManager } = {}
+    const store = new Map<string, unknown>([[KEY, "acp-stored"]])
+    const ctx: any = makeMockCtx()
+    ctx.storage = {
+      get: (k: string) => Effect.succeed(store.get(k)),
+      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+      remove: (k: string) => (extra?.removeFails ? Effect.fail(new Error("remove failed")) : Effect.sync(() => void store.delete(k))),
+    }
+    const calls = { resume: 0, newSession: 0, prompts: [] as string[] }
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      onCatalogChanged: extra?.onCatalogChanged,
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => {
+            calls.newSession++
+            return extra?.newSession ? extra.newSession() : { sessionId: "acp-fresh" }
+          },
+          resumeSession: async (params: any) => {
+            calls.resume++
+            return resume(params)
+          },
+          setModel: async () => {
+            await extra?.onSetModel?.(holder.bridge!)
+          },
+          setMode: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => {},
+          prompt: async (sid: string) => {
+            calls.prompts.push(sid)
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+    holder.bridge = bridge
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const options: LanguageModelV3CallOptions = {
+      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      headers: { "x-opencode-session-id": SID },
+    }
+    const turn = async () => {
+      const res = await lm.doStream(options)
+      return readAllParts(res.stream)
+    }
+    return { bridge, store, calls, turn, generate: () => lm.doGenerate(options) }
+  }
+
+  test("an empty `{}` session/resume result keeps the stored session", async () => {
+    for (const result of [{}, { sessionId: "" }, { sessionId: undefined }]) {
+      const { bridge, store, calls, turn } = makeResumeBridge(async () => result)
+      const parts = await turn()
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+      expect(calls.newSession).toBe(0)
+      expect(calls.prompts).toEqual(["acp-stored"])
+      expect(store.get(KEY)).toBe("acp-stored")
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a resume result that names a session id uses that id", async () => {
+    const { bridge, store, calls, turn } = makeResumeBridge(async () => ({ sessionId: "acp-renamed" }))
+    await turn()
+    expect(calls.newSession).toBe(0)
+    expect(calls.prompts).toEqual(["acp-renamed"])
+    expect(store.get(KEY)).toBe("acp-renamed")
+    await bridge.disposeAll()
+  })
+
+  const UNREADABLE = "Failed to read session acp-stored; retry, or load it with session/load"
+  for (const [code, message] of [
+    [-32002, "Resource not found"],
+    [-32601, "Method not found"],
+    [-32603, UNREADABLE],
+  ] as const) {
+    test(`resume error ${code} (${message.slice(0, 22)}...) falls back to session/new`, async () => {
+      const { bridge, store, calls, turn } = makeResumeBridge(async () => {
+        throw Object.assign(new Error(`${message} (ACP code ${code})`), { acpCode: code })
+      })
+      const parts = await turn()
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+      expect(calls.newSession).toBe(1)
+      expect(calls.prompts).toEqual(["acp-fresh"])
+      expect(store.get(KEY)).toBe("acp-fresh")
+      await bridge.disposeAll()
+    })
+  }
+
+  const finalErrors: Array<[string, () => Error]> = [
+    ["authentication required (-32000)", () => acpError(-32000)],
+    ["an unrelated internal error (-32603)", () => Object.assign(new Error("Internal error (ACP code -32603)"), { acpCode: -32603 })],
+    ["request timeout (no ACP code)", () => new Error("ACP request session/resume timed out")],
+  ]
+  for (const [label, makeErr] of finalErrors) {
+    test(`resume failure with ${label} is not turned into a new conversation`, async () => {
+      const { bridge, store, calls, turn } = makeResumeBridge(async () => {
+        throw makeErr()
+      })
+      // A rejected stream would make OpenCode Core retry the model call (up to 10 times), so the failure is a local status message.
+      const parts = await turn()
+      const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+      expect(text).toContain("Could not resume the Antigravity session")
+      expect(text).toContain("/agy-reset")
+      expect(parts.some((p) => p.type === "error")).toBe(false)
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "resume_failed" })
+      expect(calls.resume).toBe(1)
+      expect(calls.newSession).toBe(0)
+      expect(calls.prompts).toEqual([])
+      expect(store.get(KEY)).toBe("acp-stored") // the stored conversation is kept for the next attempt
+      await bridge.disposeAll()
+    })
+  }
+
+  for (const [status, raw] of [
+    ["RESOURCE_EXHAUSTED", "quota_cooldown"],
+    ["PERMISSION_DENIED", "api_error_halted"],
+  ] as const) {
+    const failResume = async () => {
+      throw acpError(-32603, { status })
+    }
+
+    test(`resume ${status} emits a halt without replacing the stored session`, async () => {
+      const { bridge, store, calls, turn } = makeResumeBridge(failResume)
+      try {
+        expectAcpHalt(await turn(), raw)
+        expect(calls).toEqual({ resume: 1, newSession: 0, prompts: [] })
+        expect(store.get(KEY)).toBe("acp-stored")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+
+    test(`doGenerate rejects on resume ${status} without replacing the stored session`, async () => {
+      // A fresh bridge reaches session/resume instead of the previous call's breaker.
+      const { bridge, store, calls, generate } = makeResumeBridge(failResume)
+      try {
+        await expect(generate()).rejects.toThrow(raw)
+        expect(calls).toEqual({ resume: 1, newSession: 0, prompts: [] })
+        expect(store.get(KEY)).toBe("acp-stored")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  }
+
+  test("a resume failure on the stale-install retry also ends the turn with a local status message", async () => {
+    let reset = false
+    const { bridge, store, calls, turn } = makeResumeBridge(
+      async () => {
+        if (calls.resume === 1) return {}
+        throw acpError(-32000)
+      },
+      {
+        // A reset that lands during setModel makes the first install stale; its storage removal fails, so the stored id stays.
+        removeFails: true,
+        onSetModel: async (b) => {
+          if (reset) return
+          reset = true
+          await b.resetSession(SID)
+        },
+      },
+    )
+    const parts = await turn()
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
+    expect(calls.resume).toBe(2)
+    expect(calls.prompts).toEqual([])
+    expect(store.get(KEY)).toBe("acp-stored")
+    await bridge.disposeAll()
+  })
+
+  test("hasLiveModelCatalog is true only for an advertised model list", () => {
+    expect(hasLiveModelCatalog(undefined)).toBe(false)
+    expect(hasLiveModelCatalog({})).toBe(false)
+    expect(hasLiveModelCatalog({ models: { availableModels: [] } })).toBe(false)
+    expect(hasLiveModelCatalog({ configOptions: [{ id: "mode", options: [{ value: "x" }] }] })).toBe(false)
+    expect(hasLiveModelCatalog({ configOptions: [{ id: "model", options: [] }] })).toBe(false)
+    expect(hasLiveModelCatalog({ models: { availableModels: [{ modelId: "m1" }] } })).toBe(true)
+    expect(hasLiveModelCatalog({ configOptions: [{ id: "model", options: [{ value: "m1" }] }] })).toBe(true)
+  })
+
+  test("a resume result without a model list does not replace the live catalog with the fallback list", async () => {
+    let changed = 0
+    const { bridge, turn } = makeResumeBridge(
+      async () => ({ sessionId: "acp-stored", configOptions: [{ id: "mode", options: [{ value: "default" }] }] }),
+      { onCatalogChanged: () => void changed++ },
+    )
+    const live: AcpDiscoveredModel[] = [
+      { id: "gemini-4-neon", name: "Gemini 4 Neon", family: "gemini-4-neon", defaultAcpModelId: "gemini-4-neon", variants: [] },
+    ]
+    ;(bridge as any).catalog = live
+    await turn()
+    expect(changed).toBe(0)
+    expect(bridge.getModels()).toBe(live)
+    await bridge.disposeAll()
+  })
+
+  test("discoverAcpModels returns no models, not the fallback list, when the session result advertises none", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-discover-"))
+    try {
+      const bin = path.join(dir, "fake-agy.mjs")
+      fs.writeFileSync(
+        bin,
+        `import readline from "node:readline"
+const rl = readline.createInterface({ input: process.stdin })
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n")
+rl.on("line", (line) => {
+  const m = JSON.parse(line)
+  if (m.method === "session/new") reply(m.id, { sessionId: "probe-1" })
+  else reply(m.id, {})
+})
+`,
+      )
+      // The runtime that runs the tests runs the stub, so no `bun` or `node` on PATH is needed.
+      const launcher = path.join(dir, "fake-agy")
+      fs.writeFileSync(launcher, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(bin)}\n`, { mode: 0o755 })
+      expect(await discoverAcpModels(dir, { binaryPath: launcher })).toEqual([])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

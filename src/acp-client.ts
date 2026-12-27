@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -11,6 +11,12 @@ export class AgyNotFoundError extends Error {
     )
     this.name = "AgyNotFoundError"
   }
+}
+
+// Quota is recognised only from the structured ACP error (data.status), never from message text or a bare code.
+export function isStructuredQuotaError(err: unknown): boolean {
+  const data = (err as { acpData?: unknown } | null | undefined)?.acpData
+  return !!data && typeof data === "object" && (data as { status?: unknown }).status === "RESOURCE_EXHAUSTED"
 }
 
 function isExecutableFile(filePath: string): boolean {
@@ -257,6 +263,17 @@ function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
 }
 
+// A session result that advertises at least one model, either as `models.availableModels` or as a `model` config option.
+export function hasLiveModelCatalog(sessionResult: any): boolean {
+  const availableModels = sessionResult?.models?.availableModels
+  if (Array.isArray(availableModels) && availableModels.length > 0) return true
+  const configOptions: Array<any> = Array.isArray(sessionResult?.configOptions)
+    ? sessionResult.configOptions
+    : []
+  const modelOpt = configOptions.find((c) => c?.id === "model")
+  return Array.isArray(modelOpt?.options) && modelOpt.options.length > 0
+}
+
 export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredModel[] {
   const availableModels: Array<{ modelId: string; name?: string }> =
     sessionResult?.models?.availableModels ?? []
@@ -376,6 +393,7 @@ export function resolveAcpModelTarget(
 
 export interface AcpProcessOptions {
   readonly cwd: string
+  readonly agent?: string
   readonly binaryPath?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
@@ -469,6 +487,28 @@ export function buildAgySpawnEnv(
   return env
 }
 
+/**
+ * Builds the spawn options for `agy acp`.
+ *
+ * `windowsHide` keeps the console window hidden on Windows: `agy.exe` is a
+ * console-subsystem binary, and OpenCode commonly runs as a headless
+ * background service, so Windows otherwise allocates a visible console per
+ * ACP process. Node ignores the flag on other platforms. `detached` stays
+ * false on Windows so the process remains tied to the plugin lifecycle.
+ */
+export function buildAgySpawnOptions(
+  options: AcpProcessOptions,
+  platform: NodeJS.Platform = process.platform,
+): SpawnOptions {
+  return {
+    cwd: options.cwd,
+    stdio: ["pipe", "pipe", "pipe"],
+    env: buildAgySpawnEnv(),
+    detached: platform !== "win32",
+    windowsHide: true,
+  }
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -483,6 +523,7 @@ export class AcpProcess {
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
+    if (options.agent) args.push("--agent", options.agent)
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")
     }
@@ -492,12 +533,11 @@ export class AcpProcess {
 
     const binary = options.binaryPath ?? resolveAgyBinary()
     this.binary = binary
-    this.proc = spawn(binary, args, {
-      cwd: options.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(),
-      detached: process.platform !== "win32",
-    })
+    this.proc = spawn(
+      binary,
+      args,
+      buildAgySpawnOptions(options),
+    ) as ChildProcessWithoutNullStreams
 
     this.proc.stdin.on("error", (err) => {
       this.closed = true
@@ -1006,7 +1046,8 @@ export async function discoverAcpModels(
   try {
     await proc.initialize()
     const sess = await proc.newSession({ cwd, mcpServers: [] })
-    const catalog = buildModelCatalog(sess)
+    // An empty answer must not become FALLBACK_MODELS, which would replace a valid cached catalog.
+    const catalog = hasLiveModelCatalog(sess) ? buildModelCatalog(sess) : []
     if (sess?.sessionId) {
       await proc.closeSession(String(sess.sessionId))
     }
