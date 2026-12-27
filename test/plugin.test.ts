@@ -251,9 +251,13 @@ describe("SessionBridgeManager native ACP tool results", () => {
     ["streamed quota", "quota_cooldown", "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"],
     ["RPC denial", "api_error_halted", "ACP prompt request denied"],
   ] as const) {
-    test.each(["active", "cleared"] as const)(
-      `replays a detached ${source} halt to the same role with cooldown %s`,
-      async (cooldown) => {
+    test.each([
+      ["active", "text"], ["cleared", "text"],
+      ["active", "media"], ["cleared", "media"],
+      ["cleared", "new request"],
+    ] as const)(
+      `matches a detached ${source} halt with cooldown %s and %s`,
+      async (cooldown, kind) => {
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-detached-halt-"))
         const sessionID = "relay-halt-test"
         const acpSessionId = "acp-relay-halt"
@@ -318,6 +322,19 @@ describe("SessionBridgeManager native ACP tool results", () => {
             expect(bridge.getState(sessionID).cooldownUntil).toBeNull()
           }
 
+          const tail: LanguageModelV3CallOptions["prompt"] = []
+          if (kind !== "text") {
+            tail.push({
+              role: "user",
+              content: [
+                { type: "text", text: "Attached media from tool result:" },
+                { type: "file", mediaType: "image/png", data: "AQID" },
+              ],
+            })
+          }
+          if (kind === "new request") {
+            tail.push({ role: "user", content: [{ type: "text", text: "Start a new task" }] })
+          }
           const continuation = await lm.doStream({
             prompt: [
               user,
@@ -330,10 +347,16 @@ describe("SessionBridgeManager native ACP tool results", () => {
                   output: { type: "text", value: "actual result" },
                 }],
               },
+              ...tail,
             ],
             headers,
           })
           const parts = await readAllParts(continuation.stream)
+          if (kind === "new request") {
+            expect(promptCount).toBe(2)
+            expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
+            return
+          }
           expect(promptCount).toBe(1)
           expectAcpHalt(parts, raw)
           expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain(message)
