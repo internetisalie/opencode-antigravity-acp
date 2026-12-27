@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -14,6 +15,7 @@ import {
   resolveAcpAuthMethod,
   resolveAgyBinary,
   type AcpDiscoveredModel,
+  type AcpPromptResult,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
@@ -61,17 +63,17 @@ afterEach(() => {
   }
 })
 
-function makeMockCtx(initialStorage?: Record<string, unknown>) {
+function makeMockCtx(initialStorage?: Record<string, unknown>, directory = "/tmp/acp-test-dir") {
   const store = new Map<string, unknown>(Object.entries(initialStorage ?? {}))
   return {
-    location: { directory: "/tmp/acp-test-dir" },
+    location: { directory },
     storage: {
       get: (k: string) => Effect.succeed(store.get(k)),
       set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
       remove: (k: string) => Effect.sync(() => void store.delete(k)),
     },
     session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+      get: () => Effect.succeed({ location: { directory } }),
       update: () => Effect.void,
     },
     permission: {
@@ -244,6 +246,105 @@ describe("SessionBridgeManager native ACP tool results", () => {
       await bridge.disposeAll()
     }
   })
+
+  for (const [source, raw, message] of [
+    ["streamed quota", "quota_cooldown", "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"],
+    ["RPC denial", "api_error_halted", "ACP prompt request denied"],
+  ] as const) {
+    test.each(["active", "cleared"] as const)(
+      `replays a detached ${source} halt to the same role with cooldown %s`,
+      async (cooldown) => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "acp-detached-halt-"))
+        const sessionID = "relay-halt-test"
+        const acpSessionId = "acp-relay-halt"
+        const agent = "reviewer"
+        const headers = { "x-opencode-session-id": sessionID, "x-opencode-agent": agent }
+        const user: LanguageModelV3CallOptions["prompt"][number] = {
+          role: "user",
+          content: [{ type: "text", text: "Run tools" }],
+        }
+        const pending = Promise.withResolvers<AcpPromptResult>()
+        const endTurn: AcpPromptResult = { stopReason: "end_turn" }
+        let promptCount = 0
+        let sendUpdate: ((sessionId: string, update: AcpSessionUpdate) => void) | undefined
+        const bridge = new SessionBridgeManager(makeMockCtx(undefined, directory), directory, undefined, {
+          createProc: ({ onUpdate }) => {
+            sendUpdate = onUpdate
+            return {
+              isClosed: false,
+              initialize: async () => ({}),
+              authenticate: async () => ({}),
+              newSession: async () => ({ sessionId: acpSessionId }),
+              resumeSession: async () => ({ sessionId: acpSessionId }),
+              setModel: async () => {},
+              setMode: async () => {},
+              notifyCancel: () => {},
+              killImmediate: () => {},
+              dispose: async () => {},
+              prompt: () => {
+                promptCount++
+                return promptCount === 1 ? pending.promise : Promise.resolve(endTurn)
+              },
+            } as any
+          },
+        })
+        try {
+          const cards = path.join(directory, ".agents", "agents")
+          fs.mkdirSync(cards, { recursive: true })
+          fs.writeFileSync(path.join(cards, `${agent}.md`), "Reviewer card\n")
+          const lm = bridge.createLanguageModel("gemini-4-neon")
+          const { stream } = await lm.doStream({ prompt: [user], headers })
+          const session = (bridge as any).sessions.get(sessionID)
+          const relayed = (bridge as any).handleIncomingMcpCall(sessionID, "execute", {}, new AbortController().signal)
+          ;(bridge as any).tryFlushToolCalls(session, session.activeTurn)
+          const firstParts = await readAllParts(stream)
+          const call = firstParts.find((p) => p.type === "tool-call")
+          expect(call).toMatchObject({ toolName: "execute" })
+          expect(firstParts.at(-1)?.finishReason).toEqual({ unified: "tool-calls", raw: "tool_calls" })
+          expect(bridge.getState(sessionID).cooldownUntil).toBeNull()
+
+          if (source === "streamed quota") {
+            expect(sendUpdate).toBeDefined()
+            sendUpdate!(acpSessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: message } })
+            pending.resolve(endTurn)
+          } else {
+            pending.reject(Object.assign(new Error(message), { acpCode: -32603, acpData: { status: "PERMISSION_DENIED" } }))
+          }
+          expect(await relayed).toMatchObject({ isError: true })
+          expect(bridge.getState(sessionID).cooldownUntil).toBeGreaterThan(Date.now())
+          if (cooldown === "cleared") {
+            // An open breaker would also suppress a new ACP prompt.
+            ;(bridge as any).cooldownsByBucket.clear()
+            expect(bridge.getState(sessionID).cooldownUntil).toBeNull()
+          }
+
+          const continuation = await lm.doStream({
+            prompt: [
+              user,
+              {
+                role: "tool",
+                content: [{
+                  type: "tool-result",
+                  toolCallId: call.toolCallId,
+                  toolName: call.toolName,
+                  output: { type: "text", value: "actual result" },
+                }],
+              },
+            ],
+            headers,
+          })
+          const parts = await readAllParts(continuation.stream)
+          expect(promptCount).toBe(1)
+          expectAcpHalt(parts, raw)
+          expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain(message)
+        } finally {
+          pending.resolve(endTurn)
+          await bridge.disposeAll()
+          fs.rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+  }
 
   async function streamToolUpdates(updates: readonly AcpSessionUpdate[]) {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
@@ -3462,15 +3563,16 @@ describe("session/resume results and errors, cached catalog on empty discovery",
         }) as any,
     })
     holder.bridge = bridge
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const options: LanguageModelV3CallOptions = {
+      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      headers: { "x-opencode-session-id": SID },
+    }
     const turn = async () => {
-      const lm = bridge.createLanguageModel("gemini-4-neon")
-      const res = await lm.doStream({
-        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": SID },
-      } as any)
+      const res = await lm.doStream(options)
       return readAllParts(res.stream)
     }
-    return { bridge, store, calls, turn }
+    return { bridge, store, calls, turn, generate: () => lm.doGenerate(options) }
   }
 
   test("an empty `{}` session/resume result keeps the stored session", async () => {
@@ -3516,7 +3618,6 @@ describe("session/resume results and errors, cached catalog on empty discovery",
   const finalErrors: Array<[string, () => Error]> = [
     ["authentication required (-32000)", () => acpError(-32000)],
     ["an unrelated internal error (-32603)", () => Object.assign(new Error("Internal error (ACP code -32603)"), { acpCode: -32603 })],
-    ["structured quota error", () => acpError(-32603, { status: "RESOURCE_EXHAUSTED" })],
     ["request timeout (no ACP code)", () => new Error("ACP request session/resume timed out")],
   ]
   for (const [label, makeErr] of finalErrors) {
@@ -3529,12 +3630,45 @@ describe("session/resume results and errors, cached catalog on empty discovery",
       const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
       expect(text).toContain("Could not resume the Antigravity session")
       expect(text).toContain("/agy-reset")
-      expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
+      expect(parts.some((p) => p.type === "error")).toBe(false)
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "resume_failed" })
       expect(calls.resume).toBe(1)
       expect(calls.newSession).toBe(0)
       expect(calls.prompts).toEqual([])
       expect(store.get(KEY)).toBe("acp-stored") // the stored conversation is kept for the next attempt
       await bridge.disposeAll()
+    })
+  }
+
+  for (const [status, raw] of [
+    ["RESOURCE_EXHAUSTED", "quota_cooldown"],
+    ["PERMISSION_DENIED", "api_error_halted"],
+  ] as const) {
+    const failResume = async () => {
+      throw acpError(-32603, { status })
+    }
+
+    test(`resume ${status} emits a halt without replacing the stored session`, async () => {
+      const { bridge, store, calls, turn } = makeResumeBridge(failResume)
+      try {
+        expectAcpHalt(await turn(), raw)
+        expect(calls).toEqual({ resume: 1, newSession: 0, prompts: [] })
+        expect(store.get(KEY)).toBe("acp-stored")
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+
+    test(`doGenerate rejects on resume ${status} without replacing the stored session`, async () => {
+      // A fresh bridge reaches session/resume instead of the previous call's breaker.
+      const { bridge, store, calls, generate } = makeResumeBridge(failResume)
+      try {
+        await expect(generate()).rejects.toThrow(raw)
+        expect(calls).toEqual({ resume: 1, newSession: 0, prompts: [] })
+        expect(store.get(KEY)).toBe("acp-stored")
+      } finally {
+        await bridge.disposeAll()
+      }
     })
   }
 
