@@ -254,7 +254,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
     test.each([
       ["active", "text"], ["cleared", "text"],
       ["active", "media"], ["cleared", "media"],
-      ["cleared", "new request"],
+      ["cleared", "interrupt then new request"],
+      ["cleared", "unlabelled attachment"],
     ] as const)(
       `matches a detached ${source} halt with cooldown %s and %s`,
       async (cooldown, kind) => {
@@ -327,12 +328,14 @@ describe("SessionBridgeManager native ACP tool results", () => {
             tail.push({
               role: "user",
               content: [
-                { type: "text", text: "Attached media from tool result:" },
+                { type: "text", text: kind === "unlabelled attachment" ? "" : "Attached media from tool result:" },
                 { type: "file", mediaType: "image/png", data: "AQID" },
               ],
             })
           }
-          if (kind === "new request") {
+          if (kind === "interrupt then new request") {
+            await bridge.handleInterrupt(sessionID, "Interrupted by user")
+            expect(session.detachedHalt).toBeUndefined()
             tail.push({ role: "user", content: [{ type: "text", text: "Start a new task" }] })
           }
           const continuation = await lm.doStream({
@@ -352,7 +355,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
             headers,
           })
           const parts = await readAllParts(continuation.stream)
-          if (kind === "new request") {
+          if (kind === "interrupt then new request") {
             expect(promptCount).toBe(2)
             expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
             return
