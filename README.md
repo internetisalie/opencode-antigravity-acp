@@ -12,7 +12,8 @@ Use your **Antigravity subscription models** inside **OpenCode Desktop & CLI** t
 
 The bridge passes the OpenCode role to `agy acp --agent <name>`. Changing
 roles starts a fresh process. Compaction keeps the selected role. Ordinary
-chat (usually `build`) can run without a card. Callers that require a
+chat (usually `build`) can run without a card. Without a matching card,
+`agy` silently uses its default assistant, so callers that require a
 specific role should check `.agents/agents/<name>.md` before dispatch.
 
 OpenCode lists models discovered from `agy`, using the six-hour cache when
