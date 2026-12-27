@@ -1185,7 +1185,9 @@ export class SessionBridgeManager {
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
     const s = this.sessions.get(sessionID)
-    if (!s?.activeTurn) return
+    if (!s) return
+    s.detachedHalt = undefined
+    if (!s.activeTurn) return
     const turn = s.activeTurn
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
@@ -2645,27 +2647,16 @@ export class SessionBridgeManager {
         // Consume a detached failure before checking cooldown or sending a new prompt.
         const halt = s.detachedHalt
         s.detachedHalt = undefined
-        if (halt && halt.agent === agent) {
-          // Older results can appear in the history of a new user request.
-          const lastUser = options.prompt.findLastIndex((message, index, messages) => {
-            if (message.role !== "user") return false
-            // OpenCode's AI SDK adapter moves tool files to a synthetic
-            // user message immediately following the tool result.
-            const [label, ...files] = message.content
-            const toolMedia = messages[index - 1]?.role === "tool" &&
-              label?.type === "text" && label.text === "Attached media from tool result:" &&
-              files.length > 0 && files.every((part) => part.type === "file")
-            return !toolMedia
-          })
-          if (extractToolResultsFromPrompt(options.prompt.slice(lastUser + 1), halt.ids).size) {
-            return {
-              stream: new ReadableStream<LanguageModelV3StreamPart>({
-                start(controller) {
-                  for (const part of halt.parts) controller.enqueue(part)
-                  controller.close()
-                },
-              }),
-            }
+        // A tool result can precede user-role attachments. Match by call ID;
+        // an interrupted or failed execution invalidates this one-shot result.
+        if (halt && halt.agent === agent && extractToolResultsFromPrompt(options.prompt, halt.ids).size) {
+          return {
+            stream: new ReadableStream<LanguageModelV3StreamPart>({
+              start(controller) {
+                for (const part of halt.parts) controller.enqueue(part)
+                controller.close()
+              },
+            }),
           }
         }
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
