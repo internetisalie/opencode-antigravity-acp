@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
+import plugin from "../src/index.js"
+import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { expectAcpHalt } from "./fixtures/expect-acp-halt.js"
 
@@ -19,6 +21,7 @@ const normalFinish = { unified: "stop", raw: "end_turn" }
 
 async function withFakeAgy(check: (fixture: {
   bridge: SessionBridgeManager
+  store: Map<string, unknown>
   reopen: () => Promise<SessionBridgeManager>
   directory: string
   events: () => FakeEvent[]
@@ -52,6 +55,7 @@ async function withFakeAgy(check: (fixture: {
     const log = join(directory, "fake-agy.jsonl")
     await check({
       bridge,
+      store,
       reopen: async () => {
         await bridge.disposeAll()
         bridge = open()
@@ -122,6 +126,62 @@ function expectAgentArgv(argv: string[], agent: string) {
 }
 
 describe.skipIf(process.platform === "win32")("named Antigravity seats and ACP halts", () => {
+  test("model.request requires a build card and keeps the selected seat through compaction", async () => {
+    await withFakeAgy(async ({ bridge, directory, events, store }) => {
+      // Avoid background model discovery: every recorded process belongs to this test.
+      store.set("antigravity-acp:model-catalog:v1", { updatedAt: Date.now(), models: bridge.getModels() })
+      const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
+      const hook = (name: string, fn: any, options?: { providerID?: string }) => {
+        if (options?.providerID === ACP_PROVIDER_ID) hooks.set(name, fn)
+        return Effect.void
+      }
+      const ctx = {
+        location: { directory },
+        session: { hook, get: () => Effect.succeed({ location: { directory } }) },
+        aisdk: { hook },
+        provider: { transform: () => Effect.void, reload: () => Effect.void },
+        event: { subscribe: () => Stream.empty },
+        rpc: { register: (_: unknown, handlers: any) => {
+          hooks.set("setCodeMode", handlers.setCodeMode)
+          return Effect.void
+        } },
+        storage: {
+          get: (key: string) => Effect.succeed(store.get(key)),
+          set: (key: string, value: unknown) => Effect.sync(() => void store.set(key, value)),
+          remove: (key: string) => Effect.sync(() => void store.delete(key)),
+        },
+      }
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        yield* (plugin as any).effect(ctx)
+        yield* hooks.get("setCodeMode")!({ sessionID, codeModeEnabled: false })
+        const model = { providerID: ACP_PROVIDER_ID, modelID, variant: "low" }
+        const sdk: { model: typeof model; language?: LanguageModelV3 } = { model }
+        yield* hooks.get("language")!(sdk)
+        const request = async (agent: string, kind: "primary" | "compaction") => {
+          const headers = {}
+          await Effect.runPromise(hooks.get("model.request")!({ sessionID, model, agent, kind, headers }))
+          expect(headers).toMatchObject({ "x-opencode-agent": agent, "x-opencode-request-kind": kind })
+          return sdk.language!.doGenerate({ prompt: call(kind).prompt, headers })
+        }
+        yield* Effect.promise(async () => {
+          await expect(request("build", "primary")).rejects.toThrow(".agents/agents/build.md")
+          expect(events()).toEqual([])
+          writeCard(directory, "build", "run_command")
+          writeCard(directory, "planner", "read_file")
+          await request("build", "primary")
+          await request("planner", "primary")
+          await request("planner", "compaction")
+          const spawns = events().filter((event) => event.kind === "spawn")
+          expect(spawns).toHaveLength(2)
+          expectAgentArgv(spawns[0].argv, "build")
+          expectAgentArgv(spawns[1].argv, "planner")
+          expect(events().filter((event) => event.kind === "prompt").map(({ pid, description }) => [pid, description]))
+            .toEqual([[spawns[0].pid, "build seat"], [spawns[1].pid, "planner seat"], [spawns[1].pid, "planner seat"]])
+        })
+      })))
+    })
+  })
+
   test("passes the header as argv, loads the workspace card, and respawns on a name change", async () => {
     await withFakeAgy(async ({ bridge, directory, events }) => {
       writeCard(directory, "planner", "read_file")

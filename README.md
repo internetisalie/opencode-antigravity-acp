@@ -13,8 +13,13 @@ Use your **Antigravity subscription models** inside **OpenCode Desktop & CLI** t
 For a named OpenCode session, put the role card in the working directory at
 `.agents/agents/<name>.md`. The bridge starts `agy acp --agent <name>` for
 that role. A missing card fails before the first prompt and names the
-missing agent. Changing roles starts a fresh process. An unnamed session
-can still use the default assistant.
+missing agent. Changing roles starts a fresh process.
+
+OpenCode sends an agent even for ordinary chat. Its standard default is
+`build`, so ordinary chat needs `.agents/agents/build.md` in the workspace
+or the bridge refuses the first prompt. If you configure a different
+default, provide that agent's card instead. Compaction keeps the session's
+selected agent.
 
 Use a readable regular file with no symlinks in the workspace card path.
 Names start with an ASCII letter, digit or underscore and may also contain
