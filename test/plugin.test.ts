@@ -39,6 +39,7 @@ import {
   quotaBucketForModel,
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
+import { expectAcpHalt } from "./fixtures/expect-acp-halt.js"
 
 const bridgeEnv = [
   "ANTIGRAVITY_ACP_NATIVE_TOOLS",
@@ -1516,8 +1517,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-quota-1" },
     } as any)
     const parts1 = await readAllParts(res1.stream)
-    expect(parts1.some((p) => p.type === "error")).toBe(false)
-    expect(parts1.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+    expectAcpHalt(parts1, "quota_cooldown")
     const text1 = parts1.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
     expect(text1).toContain("quota")
     expect(factoryCalls.length).toBe(1)
@@ -1528,7 +1528,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(s.proc.isClosed).toBe(false)
     expect(s.acpSessionId).toBe("acp-quota-1")
     expect(factoryCalls[0].disposed).toBe(false)
-    expect(await (bridge as any).runStorageGet("ses-quota-1")).toBe("acp-quota-1")
+    expect(await (bridge as any).runStorageGet("ses-quota-1")).toEqual({ acpSessionId: "acp-quota-1" })
 
     // Same-pool retry is gated without spawning or prompting.
     const promptsBefore = factoryCalls[0]._state.prompts.length
@@ -1538,7 +1538,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-quota-1" },
     } as any)
     const blockedParts = await readAllParts(resBlocked.stream)
-    expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(blockedParts, "circuit_open")
     expect(factoryCalls.length).toBe(1)
     expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore)
     // Session-bucket cooldown is exposed for the GUI banner.
@@ -1605,8 +1605,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-fatal-1" },
     } as any)
     const parts = await readAllParts(res.stream)
-    expect(parts.some((p) => p.type === "error")).toBe(false)
-    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("api_error_halted")
+    expectAcpHalt(parts, "api_error_halted")
 
     // Global path kills the proc, clears the session id + storage.
     const s = (bridge as any).getOrCreateSession("ses-fatal-1")
@@ -1622,7 +1621,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       headers: { "x-opencode-session-id": "ses-fatal-1" },
     } as any)
     const blockedParts = await readAllParts(resBlocked.stream)
-    expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(blockedParts, "circuit_open")
     expect(factoryCalls.length).toBe(1)
     await bridge.disposeAll()
   })
@@ -2124,7 +2123,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       headers: { "x-opencode-session-id": "ses-local-marker" },
     } as any)
     const parts = await readAllParts(res.stream)
-    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(parts, "circuit_open")
     for (const p of parts) {
       if (p.type === "text-start" || p.type === "text-end" || p.type === "finish") {
         expect((p as any).providerMetadata?.["antigravity-acp"]?.localStatus).toBe(true)
@@ -2347,7 +2346,7 @@ describe("Remaining fixes regression", () => {
     const s1 = (bridge as any).getOrCreateSession("lr1")
     expect(s1.proc).toBeUndefined()
     expect(s1.acpSessionId).toBe("acp-lru-0")
-    expect(await (bridge as any).runStorageGet("lr1")).toBe("acp-lru-0")
+    expect(await (bridge as any).runStorageGet("lr1")).toEqual({ acpSessionId: "acp-lru-0" })
     expect(bridge.getState("lr2").connected).toBe(true)
     expect(bridge.getState("lr3").connected).toBe(true)
     await bridge.disposeAll()
@@ -2405,7 +2404,7 @@ describe("Remaining fixes regression", () => {
     await waitFor(() => factoryCalls[1].disposed)
     expect(bridge.getState("fg2").connected).toBe(false)
     // Storage for the evicted idle session is still preserved.
-    expect(await (bridge as any).runStorageGet("fg2")).toBe("acp-fg-1")
+    expect(await (bridge as any).runStorageGet("fg2")).toEqual({ acpSessionId: "acp-fg-1" })
     s1.foregroundCount = 0
     await bridge.disposeAll()
   })
@@ -2563,7 +2562,7 @@ describe("CodeRabbit final 8 findings", () => {
     releaseSettling()
     const r2 = await p2
     const parts2 = await readAllParts(r2.stream)
-    expect(parts2.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
+    expectAcpHalt(parts2, "circuit_open")
     expect(promptCalls).toHaveLength(0)
 
     // Unrelated pool proceeds on the same live session.
@@ -2863,7 +2862,7 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
+  test("d) finishTurnWithStatus preserves lastContextUsed after interrupt/error", async () => {
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
       throw new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached")
@@ -2874,8 +2873,8 @@ describe("Token/context window usage reporting", () => {
       headers: { "x-opencode-session-id": "ses-usage-d" },
     } as any)
     const parts = await readAllParts(res.stream)
+    expectAcpHalt(parts, "quota_cooldown")
     const finish = parts.find((p) => p.type === "finish")
-    expect(finish?.finishReason?.raw).toBe("quota_cooldown")
     expect(finish?.usage.inputTokens.total).toBe(7777)
     await bridge.disposeAll()
   })

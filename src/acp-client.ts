@@ -393,6 +393,7 @@ export function resolveAcpModelTarget(
 
 export interface AcpProcessOptions {
   readonly cwd: string
+  readonly agent?: string
   readonly binaryPath?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
@@ -522,6 +523,7 @@ export class AcpProcess {
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
+    if (options.agent) args.push("--agent", options.agent)
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")
     }

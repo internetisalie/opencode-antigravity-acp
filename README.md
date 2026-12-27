@@ -8,6 +8,26 @@ Use your **Antigravity subscription models** inside **OpenCode Desktop & CLI** t
 
 ![Antigravity ACP running Gemini 4 Hydrogen in OpenCode Desktop](./assets/screenshot.jpg)
 
+## Named seats in this fork
+
+For a named OpenCode session, put the role card in the working directory at
+`.agents/agents/<name>.md`. The bridge starts `agy acp --agent <name>` for
+that role. A missing card fails before the first prompt and names the
+missing agent. Changing roles starts a fresh process. An unnamed session
+can still use the default assistant.
+
+With [Antigravity's default workspace discovery](https://antigravity.google/docs/customization-discovery),
+`agy` reads `AGENTS.md` and discovers `.agents/skills/<skill>/SKILL.md`
+from the working directory up to the repository root. Skill instructions
+load on demand. The role comes from `--agent`. OpenCode's system prompt
+and role instructions are cleared for ACP models. User prompts, optional
+history handoffs and the [optional preamble](#optional-preamble) remain separate.
+
+A quota or API halt emits a stream error naming `quota_cooldown`,
+`api_error_halted` or `circuit_open`, including when the cooldown prevents
+a new prompt from being sent. `doGenerate` throws. Clients that drain the
+stream also receive `finishReason.unified: "error"` and the same raw reason.
+
 ---
 
 ## Terms of Service & Compliance — Read First
