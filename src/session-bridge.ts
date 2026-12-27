@@ -12,7 +12,6 @@ import {
   AgyNotFoundError,
   buildModelCatalog,
   discoverAcpModels,
-  hasLiveModelCatalog,
   isStructuredQuotaError,
   resolveAcpModelTarget,
   type AcpDiscoveredModel,
@@ -1711,7 +1710,7 @@ export class SessionBridgeManager {
         }
 
         s.offeredModels = buildModelCatalog(res)
-        if (hasLiveModelCatalog(res)) {
+        if (s.offeredModels.length) {
           const live = normalizeCatalog(s.offeredModels)
           if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
             const updatedAt = Date.now()
@@ -2867,14 +2866,21 @@ export class SessionBridgeManager {
               await proc.setModel(acpSessionId, target.acpModelId)
             } catch {
               // Only the final answer confirms both settings survived the change.
-              const selected = await proc.setConfigOption(acpSessionId, "model", target.baseModelId)
-                .then((res) => target.thoughtLevel
-                  ? proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
-                  : res)
-                .catch(() => undefined)
-              const current = (id: string) => selected?.configOptions?.find((o: any) => o.id === id)?.currentValue
-              if (current("model") !== target.baseModelId ||
-                  (target.thoughtLevel && current("thought_level") !== target.thoughtLevel)) {
+              let selected
+              try {
+                selected = await proc.setConfigOption(acpSessionId, "model", target.baseModelId)
+                if (target.thoughtLevel) {
+                  selected = await proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
+                }
+              } catch {
+                selected = undefined
+              }
+              const options = Array.isArray(selected?.configOptions) ? selected.configOptions : []
+              const current = (id: string) => options.find((o: any) => o?.id === id)?.currentValue
+              if (
+                current("model") !== target.baseModelId ||
+                (target.thoughtLevel && current("thought_level") !== target.thoughtLevel)
+              ) {
                 const ids = offered.flatMap((m) => [m.id, ...m.variants.map((v) => v.acpModelId)])
                 throw new Error(`Antigravity could not select ${target.acpModelId}. Offered by this session: ${ids.join(", ") || "none reported"}.`)
               }

@@ -162,7 +162,7 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
       return proc as unknown as AcpProcess
     },
   })
-  const model = bridge.createLanguageModel(bridge.getModels()[0].id)
+  const model = bridge.createLanguageModel("gemini-4-neon")
   return {
     bridge, prompts, newSessions, resumeAttempts, preambleReads, warmInstalled: warmInstalled.promise,
     disconnect: (canResume: boolean) => { resumeWorks = canResume; exit() },

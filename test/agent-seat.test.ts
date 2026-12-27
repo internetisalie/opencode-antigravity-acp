@@ -127,9 +127,12 @@ function expectAgentArgv(argv: string[], agent: string) {
 
 describe.skipIf(process.platform === "win32")("named Antigravity seats and ACP halts", () => {
   test("model.request passes build and keeps the selected seat through compaction", async () => {
-    await withFakeAgy(async ({ bridge, directory, events, store }) => {
+    await withFakeAgy(async ({ directory, events, store }) => {
       // Avoid background model discovery: every recorded process belongs to this test.
-      store.set("antigravity-acp:model-catalog:v1", { updatedAt: Date.now(), models: bridge.getModels() })
+      store.set("antigravity-acp:model-catalog:v1", {
+        updatedAt: Date.now(),
+        models: [{ id: modelID, name: modelID, defaultAcpModelId: modelID, variants: [] }],
+      })
       const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
       const hook = (name: string, fn: any, options?: { providerID?: string }) => {
         if (options?.providerID === ACP_PROVIDER_ID) hooks.set(name, fn)

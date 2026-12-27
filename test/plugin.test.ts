@@ -702,7 +702,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
-  test.each(["reject", "empty", "wrong model", "wrong effort", "confirmed"])(
+  test.each(["reject", "effort rejected", "empty", "wrong model", "wrong effort", "confirmed"])(
     "model selection after combined ID refusal: %s",
     async (reply) => {
       const prompts: string[] = []
@@ -724,6 +724,7 @@ describe("Model catalog & family visibility", () => {
           setConfigOption: async (_: string, key: string, value: string) => {
             settings.push(`${key}:${value}`)
             if (reply === "reject") throw new Error("invalid option")
+            if (reply === "effort rejected" && key === "thought_level") throw new Error("invalid effort")
             if (reply === "empty") return {}
             return { configOptions: [
               { id: "model", currentValue: reply === "wrong model" ? "other" : "asked" },
@@ -1488,6 +1489,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         initialize: async () => ({}),
         authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-claimed-1" }),
+        setModel: async () => {},
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setMode: async () => {},
         setConfigOption: async () => {},
@@ -1713,7 +1715,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     const lmGemini = bridge.createLanguageModel("gemini-4-hydrogen")
     const resOk = await lmGemini.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello gemini" }] }],
-      headers: { "x-opencode-session-id": "ses-quota-1" },
+      headers: { "x-opencode-session-id": "ses-quota-1", "x-opencode-variant": "high" },
     } as any)
     const okParts = await readAllParts(resOk.stream)
     expect(okParts.some((p) => p.type === "error")).toBe(false)
