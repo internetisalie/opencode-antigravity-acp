@@ -7,12 +7,9 @@ import type {
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
-import { accessSync, constants, realpathSync, statSync } from "node:fs"
-import { join } from "node:path"
 import {
   AcpProcess,
   AgyNotFoundError,
-  FALLBACK_MODELS,
   buildModelCatalog,
   discoverAcpModels,
   hasLiveModelCatalog,
@@ -50,22 +47,6 @@ import {
 const OPENCODE_QUESTION_TOOL = "question"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
-
-// agy silently uses its default assistant when the requested card is absent.
-function requireAgentCard(cwd: string, agent: string): void {
-  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(agent)) {
-    throw new Error(`Invalid Antigravity agent name ${JSON.stringify(agent)}: expected a single card name.`)
-  }
-  const card = `.agents/agents/${agent}.md`
-  try {
-    const file = join(realpathSync(cwd), card)
-    if (realpathSync(file) === file && statSync(file).isFile()) {
-      accessSync(file, constants.R_OK)
-      return
-    }
-  } catch {}
-  throw new Error(`Unknown Antigravity agent "${agent}": expected a readable workspace card at ${card}.`)
-}
 
 class PluginDisposedError extends Error {
   constructor() {
@@ -178,6 +159,7 @@ interface BridgeSession {
   detachedHalt?: { agent?: string; ids: Set<string>; parts: LanguageModelV3StreamPart[] }
   proc?: AcpProcess
   lastModelId?: string
+  offeredModels?: readonly AcpDiscoveredModel[]
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
@@ -496,7 +478,7 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
-  private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
+  private catalog: readonly AcpDiscoveredModel[] = []
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
@@ -1463,12 +1445,10 @@ export class SessionBridgeManager {
       }
       if (!opts.warm && (s.proc || s.acpSessionId) && s.procAgent !== opts.agent) {
         // Includes a completed background warm and a proc kept by a soft handoff.
-        if (opts.agent) requireAgentCard(s.cwd, opts.agent)
         await this.resetSession(s.sessionID)
         continue
       }
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-        if (s.procAgent) requireAgentCard(s.cwd, s.procAgent)
         // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
         // now serves a different tool set than the session was created with
         // (warmed empty list, or mid-session tool change), refresh the
@@ -1503,6 +1483,7 @@ export class SessionBridgeManager {
             const res = await proc.newSession({ cwd: s.cwd, mcpServers })
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
+            s.offeredModels = buildModelCatalog(res)
             s.pendingPreambleSessionId = s.acpSessionId
             s.acpToolsSignature = acpToolsSignatureFor(s)
             s.lastModelId = undefined
@@ -1584,7 +1565,6 @@ export class SessionBridgeManager {
         }
       }
       s.procAgent = agent
-      if (agent) requireAgentCard(s.cwd, agent)
 
       let disposedByBridge = false
       // Reuse the session's live proc when it survived a soft handoff reset
@@ -1730,8 +1710,9 @@ export class SessionBridgeManager {
           await this.runStorageSet(s.sessionID, s.acpSessionId, agent)
         }
 
+        s.offeredModels = buildModelCatalog(res)
         if (hasLiveModelCatalog(res)) {
-          const live = normalizeCatalog(buildModelCatalog(res))
+          const live = normalizeCatalog(s.offeredModels)
           if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
             const updatedAt = Date.now()
             this.catalog = live
@@ -2876,18 +2857,26 @@ export class SessionBridgeManager {
         let ensuredGeneration = s.startGeneration
 
         // Apply model + thinking level target
-        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
         const applyModelTarget = async (): Promise<void> => {
+          const offered = s.offeredModels ?? []
+          const target = resolveAcpModelTarget(offered.length ? offered : bridge.catalog, modelID, variant)
           if (s.lastModelId !== target.acpModelId) {
+            // A partially applied fallback can invalidate the previous selection.
+            s.lastModelId = undefined
             try {
               await proc.setModel(acpSessionId, target.acpModelId)
             } catch {
-              // Fallback to configOptions if combined ID isn't accepted on a model update
-              await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
-              if (target.thoughtLevel) {
-                await proc
-                  .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
-                  .catch(() => {})
+              // Only the final answer confirms both settings survived the change.
+              const selected = await proc.setConfigOption(acpSessionId, "model", target.baseModelId)
+                .then((res) => target.thoughtLevel
+                  ? proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
+                  : res)
+                .catch(() => undefined)
+              const current = (id: string) => selected?.configOptions?.find((o: any) => o.id === id)?.currentValue
+              if (current("model") !== target.baseModelId ||
+                  (target.thoughtLevel && current("thought_level") !== target.thoughtLevel)) {
+                const ids = offered.flatMap((m) => [m.id, ...m.variants.map((v) => v.acpModelId)])
+                throw new Error(`Antigravity could not select ${target.acpModelId}. Offered by this session: ${ids.join(", ") || "none reported"}.`)
               }
             }
             s.lastModelId = target.acpModelId

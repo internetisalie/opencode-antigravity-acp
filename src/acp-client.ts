@@ -167,98 +167,6 @@ export interface AcpPromptResult {
   }
 }
 
-export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
-  {
-    id: "gemini-4-neon",
-    name: "Gemini 4 Neon",
-    family: "gemini-4-neon",
-    defaultAcpModelId: "gemini-4-neon-high",
-    variants: [
-      { id: "low", acpModelId: "gemini-4-neon-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-neon-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-neon-high", thoughtLevel: "high" },
-      { id: "xhigh", acpModelId: "gemini-4-neon-xhigh", thoughtLevel: "xhigh" },
-    ],
-  },
-  {
-    id: "gemini-4-argon",
-    name: "Gemini 4 Argon",
-    family: "gemini-4-argon",
-    defaultAcpModelId: "gemini-4-argon-medium",
-    variants: [
-      { id: "low", acpModelId: "gemini-4-argon-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-argon-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-argon-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "gemini-4-hydrogen",
-    name: "Gemini 4 Hydrogen",
-    family: "gemini-4-hydrogen",
-    defaultAcpModelId: "gemini-4-hydrogen-high",
-    variants: [
-      { id: "low", acpModelId: "gemini-4-hydrogen-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-hydrogen-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-hydrogen-high", thoughtLevel: "high" },
-      { id: "xhigh", acpModelId: "gemini-4-hydrogen-xhigh", thoughtLevel: "xhigh" },
-    ],
-  },
-  {
-    id: "gemini-pro-orchestrator-neon",
-    name: "Orchestrator (Neon)",
-    family: "gemini-pro-orchestrator-neon",
-    defaultAcpModelId: "gemini-pro-orchestrator-neon",
-    variants: [],
-  },
-  {
-    id: "gemini-pro-orchestrator-g1-pro",
-    name: "Orchestrator (Argon)",
-    family: "gemini-pro-orchestrator-g1-pro",
-    defaultAcpModelId: "gemini-pro-orchestrator-g1-pro",
-    variants: [],
-  },
-  {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    family: "gemini-3.8-flash",
-    defaultAcpModelId: "gemini-3.8-flash-medium",
-    variants: [
-      { id: "low", acpModelId: "gemini-3.8-flash-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-3.8-flash-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-3.8-flash-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "claude-opus-5-5",
-    name: "Claude Opus 5.5",
-    family: "claude-opus-5-5",
-    defaultAcpModelId: "claude-opus-5-5-medium",
-    variants: [
-      { id: "low", acpModelId: "claude-opus-5-5-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "claude-opus-5-5-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "claude-opus-5-5-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "claude-sonnet-5-5",
-    name: "Claude Sonnet 5.5",
-    family: "claude-sonnet-5-5",
-    defaultAcpModelId: "claude-sonnet-5-5-medium",
-    variants: [
-      { id: "low", acpModelId: "claude-sonnet-5-5-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "claude-sonnet-5-5-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "claude-sonnet-5-5-high", thoughtLevel: "high" },
-    ],
-  },
-  {
-    id: "gpt-oss-120b-medium",
-    name: "GPT-OSS 120B (Medium)",
-    family: "gpt-oss-120b-medium",
-    defaultAcpModelId: "gpt-oss-120b-medium",
-    variants: [],
-  },
-]
-
 function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
 }
@@ -289,7 +197,7 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
     : []
 
   if (baseList.length === 0 && availableModels.length === 0) {
-    return FALLBACK_MODELS
+    return []
   }
 
   if (baseList.length === 0) {
@@ -376,12 +284,10 @@ export function resolveAcpModelTarget(
   }
   if (variant) {
     const matched = found.variants.find((v) => v.id === variant)
-    if (matched) {
-      return {
-        baseModelId: found.id,
-        acpModelId: matched.acpModelId,
-        thoughtLevel: matched.thoughtLevel,
-      }
+    return {
+      baseModelId: found.id,
+      acpModelId: matched?.acpModelId ?? `${found.id}-${variant}`,
+      thoughtLevel: matched?.thoughtLevel ?? variant,
     }
   }
   return {
@@ -1046,8 +952,7 @@ export async function discoverAcpModels(
   try {
     await proc.initialize()
     const sess = await proc.newSession({ cwd, mcpServers: [] })
-    // An empty answer must not become FALLBACK_MODELS, which would replace a valid cached catalog.
-    const catalog = hasLiveModelCatalog(sess) ? buildModelCatalog(sess) : []
+    const catalog = buildModelCatalog(sess)
     if (sess?.sessionId) {
       await proc.closeSession(String(sess.sessionId))
     }

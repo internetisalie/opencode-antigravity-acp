@@ -10,22 +10,15 @@ Use your **Antigravity subscription models** inside **OpenCode Desktop & CLI** t
 
 ## Named seats in this fork
 
-For a named OpenCode session, put the role card in the working directory at
-`.agents/agents/<name>.md`. The bridge starts `agy acp --agent <name>` for
-that role. A missing card fails before the first prompt and names the
-missing agent. Changing roles starts a fresh process.
+The bridge passes the OpenCode role to `agy acp --agent <name>`. Changing
+roles starts a fresh process. Compaction keeps the selected role. Ordinary
+chat (usually `build`) can run without a card. Callers that require a
+specific role should check `.agents/agents/<name>.md` before dispatch.
 
-OpenCode sends an agent even for ordinary chat. Its standard default is
-`build`, so ordinary chat needs `.agents/agents/build.md` in the workspace
-or the bridge refuses the first prompt. If you configure a different
-default, provide that agent's card instead. Compaction keeps the session's
-selected agent.
-
-Use a readable regular file with no symlinks in the workspace card path.
-Names start with an ASCII letter, digit or underscore and may also contain
-dots and hyphens after the first character. The bridge checks the path;
-`agy` interprets the card. OpenCode still selects the requested model and
-variant through ACP.
+OpenCode lists models discovered from `agy`, using the six-hour cache when
+available. If `agy` rejects the requested model and cannot confirm it via
+configuration, the bridge stops before sending the prompt and reports the
+models offered by that session.
 
 With [Antigravity's default workspace discovery](https://antigravity.google/docs/customization-discovery),
 `agy` reads `AGENTS.md` and discovers `.agents/skills/<skill>/SKILL.md`

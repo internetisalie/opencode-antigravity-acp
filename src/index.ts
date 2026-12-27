@@ -73,6 +73,9 @@ export default Plugin.define({
       yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
 
       const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
+      if (!bridge.getModels().length) {
+        console.warn("antigravity-acp: no cached models; waiting for agy discovery before listing models")
+      }
 
       yield* ctx.provider.transform((editor) => {
         if (editor.get(ACP_PROVIDER_ID as any)) {

@@ -78,8 +78,8 @@ async function withFakeAgy(check: (fixture: {
   }
 }
 
-function writeCard(directory: string, agent: string, tools: string, folder = ".agents") {
-  const cards = join(directory, folder, "agents")
+function writeCard(directory: string, agent: string, tools: string) {
+  const cards = join(directory, ".agents", "agents")
   mkdirSync(cards, { recursive: true })
   writeFileSync(join(cards, `${agent}.md`), `---
 description: ${agent} seat
@@ -126,7 +126,7 @@ function expectAgentArgv(argv: string[], agent: string) {
 }
 
 describe.skipIf(process.platform === "win32")("named Antigravity seats and ACP halts", () => {
-  test("model.request requires a build card and keeps the selected seat through compaction", async () => {
+  test("model.request passes build and keeps the selected seat through compaction", async () => {
     await withFakeAgy(async ({ bridge, directory, events, store }) => {
       // Avoid background model discovery: every recorded process belongs to this test.
       store.set("antigravity-acp:model-catalog:v1", { updatedAt: Date.now(), models: bridge.getModels() })
@@ -164,8 +164,6 @@ describe.skipIf(process.platform === "win32")("named Antigravity seats and ACP h
           return sdk.language!.doGenerate({ prompt: call(kind).prompt, headers })
         }
         yield* Effect.promise(async () => {
-          await expect(request("build", "primary")).rejects.toThrow(".agents/agents/build.md")
-          expect(events()).toEqual([])
           writeCard(directory, "build", "run_command")
           writeCard(directory, "planner", "read_file")
           await request("build", "primary")
@@ -261,18 +259,6 @@ describe.skipIf(process.platform === "win32")("named Antigravity seats and ACP h
       expectAgentArgv(spawns[1].argv, "planner")
       expect(events().filter((event) => event.kind === "prompt").map(({ pid }) => pid))
         .toEqual([spawns[1].pid, warmed[0].pid])
-    })
-  })
-
-  test("refuses a name without a matching .agents/agents card before sending a prompt", async () => {
-    await withFakeAgy(async ({ bridge, directory, events }) => {
-      const agent = "missing-ldv-443-seat"
-      writeCard(directory, "planner", "read_file")
-      writeCard(directory, agent, "read_file", ".opencode")
-      const model = bridge.createLanguageModel(modelID)
-      await expect(model.doStream(call("Do the work", agent))).rejects.toThrow(agent)
-      await expect(model.doStream(call("Wrong directory", "../agents/planner"))).rejects.toThrow("../agents/planner")
-      expect(events()).toEqual([])
     })
   })
 
