@@ -2647,7 +2647,16 @@ export class SessionBridgeManager {
         s.detachedHalt = undefined
         if (halt && halt.agent === agent) {
           // Older results can appear in the history of a new user request.
-          const lastUser = options.prompt.findLastIndex((message) => message.role === "user")
+          const lastUser = options.prompt.findLastIndex((message, index, messages) => {
+            if (message.role !== "user") return false
+            // OpenCode's AI SDK adapter moves tool files to a synthetic
+            // user message immediately following the tool result.
+            const [label, ...files] = message.content
+            const toolMedia = messages[index - 1]?.role === "tool" &&
+              label?.type === "text" && label.text === "Attached media from tool result:" &&
+              files.length > 0 && files.every((part) => part.type === "file")
+            return !toolMedia
+          })
           if (extractToolResultsFromPrompt(options.prompt.slice(lastUser + 1), halt.ids).size) {
             return {
               stream: new ReadableStream<LanguageModelV3StreamPart>({
