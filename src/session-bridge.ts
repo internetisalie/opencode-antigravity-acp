@@ -174,6 +174,8 @@ interface BridgeSession {
   acpSessionId?: string
   /** Spawn-time identity of the process and its resumable ACP session. */
   procAgent?: string
+  // A tool step may have closed its stream before the ACP prompt failed.
+  detachedHalt?: { agent?: string; ids: Set<string>; parts: LanguageModelV3StreamPart[] }
   proc?: AcpProcess
   lastModelId?: string
   lastModeApplied?: AcpMode
@@ -244,18 +246,18 @@ function isDefaultSessionTitle(title: unknown): boolean {
 // that `agy acp` 1.5.25 answers for a stored session it cannot read. Auth (-32000), quota, timeouts, process exits
 // and other internal errors say nothing about the stored session and must not start a new conversation.
 function mayFallBackToNewSession(err: unknown): boolean {
-  if (isStructuredQuotaError(err)) return false
+  if (apiHalt(err)) return false
   const e = err as { acpCode?: unknown; message?: unknown } | null | undefined
   if (e?.acpCode === -32002 || e?.acpCode === -32601) return true
   return e?.acpCode === -32603 && typeof e.message === "string" && /failed to read session/i.test(e.message)
 }
 
 /**
- * Thrown when `session/resume` fails for a reason that is not about the stored session. It is turned into a local
- * status message instead of a rejected stream, because OpenCode Core retries a failed model call.
+ * Preserve quota and permission failures across resume. Other failures
+ * remain local status messages so Core does not retry them automatically.
  */
 class AcpResumeFailedError extends Error {
-  constructor(cause: unknown) {
+  constructor(cause: unknown, readonly halt = apiHalt(cause)) {
     super(cause instanceof Error ? cause.message : String(cause))
     this.name = "AcpResumeFailedError"
   }
@@ -298,6 +300,16 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
  */
 function isGlobalBreakerError(message: string): boolean {
   return /\(code 403\)|PERMISSION_DENIED/i.test(message)
+}
+
+function apiHalt(error: unknown) {
+  const rpc = error as { acpCode?: number; acpData?: { status?: string } } | null
+  const message = error instanceof Error ? error.message : String(error)
+  if (rpc?.acpCode === 403 || rpc?.acpData?.status === "PERMISSION_DENIED" || isGlobalBreakerError(message))
+    return "api_error_halted"
+  if (rpc?.acpCode === 429 || isStructuredQuotaError(error) || API_ERROR_ABORT_PATTERN.test(message))
+    return "quota_cooldown"
+  return undefined
 }
 
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
@@ -1051,6 +1063,7 @@ export class SessionBridgeManager {
           this.activeProcs.delete(proc)
         }
         s.procAgent = undefined
+        s.detachedHalt = undefined
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
@@ -1220,6 +1233,13 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
+    if (s.activeTurn === turn && turn.abortedOnApiError && !turn.controller && turn.dispatchedCallIds.size) {
+      s.detachedHalt = {
+        agent: s.procAgent,
+        ids: new Set(turn.dispatchedCallIds),
+        parts: turn.bufferedParts,
+      }
+    }
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -2622,6 +2642,23 @@ export class SessionBridgeManager {
         s.setupLock = new Promise<void>((resolve) => { releaseSetup = resolve })
         s.foregroundCount = (s.foregroundCount ?? 0) + 1
         try {
+        // Consume a detached failure before checking cooldown or sending a new prompt.
+        const halt = s.detachedHalt
+        s.detachedHalt = undefined
+        if (halt && halt.agent === agent) {
+          // Older results can appear in the history of a new user request.
+          const lastUser = options.prompt.findLastIndex((message) => message.role === "user")
+          if (extractToolResultsFromPrompt(options.prompt.slice(lastUser + 1), halt.ids).size) {
+            return {
+              stream: new ReadableStream<LanguageModelV3StreamPart>({
+                start(controller) {
+                  for (const part of halt.parts) controller.enqueue(part)
+                  controller.close()
+                },
+              }),
+            }
+          }
+        }
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
         if (existingTurn && s.procAgent === agent && existingTurn.dispatchedCallIds.size > 0) {
@@ -2796,9 +2833,14 @@ export class SessionBridgeManager {
           await bridge.softResetForHandoff(sessionID)
         }
 
-        // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.
         const resumeFailedResponse = (err: unknown) => {
           if (!(err instanceof AcpResumeFailedError)) return undefined
+          if (err.halt) {
+            const bucket = err.halt === "api_error_halted" ? "global" : quotaBucketForModel(modelID)
+            s.lastError = bridge.tripCircuitBreaker(err.message, bucket).reason
+            bridge.notifyChanged(sessionID)
+            return { stream: bridge.createImmediateTextStream(`Could not resume the Antigravity session: ${err.message}`, err.halt) }
+          }
           const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
           s.lastError = msg
           bridge.notifyChanged(sessionID)
@@ -2991,11 +3033,10 @@ export class SessionBridgeManager {
               const error = err instanceof Error ? err : new Error(String(err))
               turn.promptError = error
 
-              const rpc = error as Error & { acpCode?: number; acpData?: { status?: string } }
-              const denied = rpc.acpCode === 403 || rpc.acpData?.status === "PERMISSION_DENIED"
-              if (denied || rpc.acpCode === 429 || isStructuredQuotaError(error) || API_ERROR_ABORT_PATTERN.test(error.message)) {
+              const halt = apiHalt(error)
+              if (halt) {
                 turn.abortedOnApiError = true
-                if (denied || isGlobalBreakerError(error.message)) {
+                if (halt === "api_error_halted") {
                   // Fatal/auth-level: trip the global breaker and tear the session down.
                   const rec = bridge.tripCircuitBreaker(error.message, "global")
                   s.lastError = rec.reason

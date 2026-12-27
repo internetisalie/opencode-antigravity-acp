@@ -16,6 +16,12 @@ that role. A missing card fails before the first prompt and names the
 missing agent. Changing roles starts a fresh process. An unnamed session
 can still use the default assistant.
 
+Use a readable regular file with no symlinks in the workspace card path.
+Names start with an ASCII letter, digit or underscore and may also contain
+dots and hyphens after the first character. The bridge checks the path;
+`agy` interprets the card. OpenCode still selects the requested model and
+variant through ACP.
+
 With [Antigravity's default workspace discovery](https://antigravity.google/docs/customization-discovery),
 `agy` reads `AGENTS.md` and discovers `.agents/skills/<skill>/SKILL.md`
 from the working directory up to the repository root. Skill instructions
