@@ -6,7 +6,6 @@ import path from "node:path"
 import { Effect, Stream } from "effect"
 import {
   AgyNotFoundError,
-  FALLBACK_MODELS,
   buildAgySpawnEnv,
   buildAgySpawnOptions,
   buildModelCatalog,
@@ -703,24 +702,64 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
-  test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
-    expect(FALLBACK_MODELS).toHaveLength(9)
-    const families = new Set<string>()
-    let totalTargets = 0
-    for (const m of FALLBACK_MODELS) {
-      expect(m.name).not.toContain("(ACP)")
-      expect(m.family).toBe(m.id)
-      expect(families.has(m.family!)).toBe(false)
-      families.add(m.family!)
-      totalTargets += m.variants.length > 0 ? m.variants.length : 1
-    }
-    expect(totalTargets).toBe(23)
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")?.name).toBe(
-      "Orchestrator (Neon)",
-    )
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-g1-pro")?.name).toBe(
-      "Orchestrator (Argon)",
-    )
+  test.each(["reject", "effort rejected", "empty", "wrong model", "wrong effort", "confirmed"])(
+    "model selection after combined ID refusal: %s",
+    async (reply) => {
+      const prompts: string[] = []
+      const settings: string[] = []
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        createProc: () => ({
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({
+            sessionId: "trial",
+            models: { availableModels: [{ modelId: "other-low" }, { modelId: "asked-medium" }] },
+            configOptions: [{ id: "model", options: [{ value: "asked" }] }],
+          }),
+          setMode: async () => {},
+          setModel: async (_: string, id: string) => {
+            settings.push(id)
+            throw new Error("invalid model")
+          },
+          setConfigOption: async (_: string, key: string, value: string) => {
+            settings.push(`${key}:${value}`)
+            if (reply === "reject") throw new Error("invalid option")
+            if (reply === "effort rejected" && key === "thought_level") throw new Error("invalid effort")
+            if (reply === "empty") return {}
+            return { configOptions: [
+              { id: "model", currentValue: reply === "wrong model" ? "other" : "asked" },
+              { id: "thought_level", currentValue: reply === "wrong effort" ? "medium" : "low" },
+            ] }
+          },
+          prompt: async (id: string) => { prompts.push(id); return { stopReason: "end_turn" } },
+          dispose: async () => {},
+        }) as any,
+      })
+      try {
+        await bridge.setCodeMode("ses-model", false)
+        const turn = bridge.createLanguageModel("asked").doGenerate({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": "ses-model", "x-opencode-variant": "low" },
+        })
+        if (reply === "confirmed") await turn
+        else await expect(turn).rejects.toThrow(/asked-low.*asked-medium.*other-low/)
+        expect(prompts).toEqual(reply === "confirmed" ? ["trial"] : [])
+        expect(settings).toEqual(reply === "reject"
+          ? ["asked-low", "model:asked"]
+          : ["asked-low", "model:asked", "thought_level:low"])
+      } finally {
+        await bridge.disposeAll()
+        resetSharedCatalogForTests()
+      }
+    },
+  )
+
+  test("a cold start lists nothing until agy advertises models", async () => {
+    resetSharedCatalogForTests()
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+    expect(bridge.getModels()).toEqual([])
+    expect(buildModelCatalog({})).toEqual([])
+    await bridge.disposeAll()
   })
 
   test("buildModelCatalog strips (ACP), discovers extra suffixes and standalone models", () => {
@@ -1450,6 +1489,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         initialize: async () => ({}),
         authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-claimed-1" }),
+        setModel: async () => {},
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setMode: async () => {},
         setConfigOption: async () => {},
@@ -1675,7 +1715,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     const lmGemini = bridge.createLanguageModel("gemini-4-hydrogen")
     const resOk = await lmGemini.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello gemini" }] }],
-      headers: { "x-opencode-session-id": "ses-quota-1" },
+      headers: { "x-opencode-session-id": "ses-quota-1", "x-opencode-variant": "high" },
     } as any)
     const okParts = await readAllParts(resOk.stream)
     expect(okParts.some((p) => p.type === "error")).toBe(false)
